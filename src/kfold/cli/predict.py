@@ -33,11 +33,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="Select structure workflow, apo preparation, complex, or affinity.",
     )
     parser.add_argument(
-        "--affinity-checkpoint",
-        type=Path,
-        help="Joint head or bundled backbone and head for --stage affinity.",
-    )
-    parser.add_argument(
         "-i",
         "--input",
         type=Path,
@@ -118,7 +113,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model-path",
         default="kaist-ai-bio/kfold",
-        help="Model ID, local directory, or combined K-Fold checkpoint.",
+        help="Model ID or local directory.",
     )
     parser.add_argument(
         "--kernel",
@@ -262,10 +257,6 @@ def _load_queries(args: argparse.Namespace) -> list[Query]:
         if getattr(args, name) < 1:
             raise ValueError(f"--{name.replace('_', '-')} must be positive.")
     if args.stage == "affinity":
-        if args.affinity_checkpoint is None or not args.affinity_checkpoint.is_file():
-            raise ValueError(
-                "--stage affinity requires an existing --affinity-checkpoint."
-            )
         if args.enable_apo_adapter or args.disable_struct_encoder:
             raise ValueError(
                 "Affinity requires the apo encoder and a single, unmixed trunk."

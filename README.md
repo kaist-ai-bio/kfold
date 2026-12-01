@@ -13,6 +13,11 @@ For these challenging biomolecular systems, K-Fold with [AtlasFold](https://gith
 
 ![Success rates for antibody–antigen interfaces and molecular-glue degrader complexes across models.](docs/images/comparison.png)
 
+K-Fold v1.2.0 introduced an affinity head for predicting protein–ligand binding affinity.
+See the [affinity benchmark tables](docs/affinity-inference.md#benchmark-results) for the full comparison.
+
+![Pearson correlation by method on the FEP+4 and OpenFE affinity benchmarks.](docs/images/affinity-comparison.png)
+
 ## Model parameters
 
 K-Fold uses pretrained [AtlasLM](https://github.com/SeonghwanSeo/atlasfold) for protein sequence representations and [TriProRep](https://github.com/hsjang0/TriProRep) for protein structure representations.

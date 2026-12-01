@@ -23,12 +23,15 @@ import tempfile
 from pathlib import Path
 
 import torch
+from huggingface_hub import hf_hub_download
 
+from kfold.cli import prepare_apo
 from kfold.cli.multigpu import distribute, launch
 from kfold.cli.predict_complex import _load_prepared_query
-from kfold.inference.affinity import load_affinity_models, predict_affinity
+from kfold.inference.affinity import load_affinity_head, predict_affinity
 from kfold.inference.query import LigandSequence, ProteinSequence, Query
 from kfold.inference.runner import KFoldRunner
+from kfold.model import KFold
 
 logger = logging.getLogger("affinity")
 
@@ -68,20 +71,25 @@ def _pending_jobs(
         for seed in args.seeds:
             job_dir = args.out_dir / query.name / f"{query.name}_seed-{seed}"
             apo_dir = job_dir.parent if args.share_apo_seeds is not None else job_dir
-            prepared = _load_prepared_query(query, apo_dir)
-            if _query_identity(prepared) != identity:
-                raise ValueError(
-                    f"{query.name}: prepared query differs from the requested input. "
-                    "Rerun --stage apo --overwrite for the changed query."
-                )
             output = job_dir / "affinity.json"
-            if args.overwrite or not output.is_file():
-                jobs.append((prepared, seed, output))
+            if not args.overwrite and prepare_apo.is_apo_prepared(query, apo_dir):
+                prepared = _load_prepared_query(query, apo_dir)
+                if _query_identity(prepared) != identity:
+                    raise ValueError(
+                        f"{query.name}: prepared query differs from the requested input. "
+                        "Rerun --stage affinity --overwrite for the changed query."
+                    )
+                # A regenerated shared apo can invalidate scores from other seeds.
+                prepared_at = (apo_dir / "query.json").stat().st_mtime_ns
+                if output.is_file() and output.stat().st_mtime_ns >= prepared_at:
+                    continue
+            jobs.append((query, seed, output))
     return jobs
 
 
 def dry_run(args: argparse.Namespace, queries: list[Query]) -> None:
     jobs = _pending_jobs(args, queries)
+    prepare_apo.dry_run(args, queries)
     logger.info("Affinity inference: %d pending query/seed jobs.", len(jobs))
 
 
@@ -91,10 +99,23 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
     if not jobs:
         return
 
+    model_path = Path(args.model_path)
+    args.affinity_checkpoint = (
+        model_path / "weights/affinity.pth"
+        if model_path.is_dir()
+        else Path(
+            hf_hub_download(
+                args.model_path,
+                filename="weights/affinity.pth",
+                cache_dir=args.cache_dir,
+            )
+        )
+    )
     with args.affinity_checkpoint.open("rb") as stream:
         args.affinity_checkpoint_sha256 = hashlib.file_digest(
             stream, "sha256"
         ).hexdigest()
+    prepare_apo.run(args, queries)
     costs = [query.priority[0] ** 2 for query, _, _ in jobs]
     groups = distribute(costs, min(len(jobs), len(args.gpu_ids)), args.distribution)
     launch(
@@ -109,8 +130,8 @@ def _worker(
     gpu_id: int, args: argparse.Namespace, jobs: list[tuple[Query, int, Path]]
 ) -> None:
     device = torch.device("cuda", gpu_id)
-    model, head, model_reference = load_affinity_models(
-        args.affinity_checkpoint,
+    head = load_affinity_head(args.affinity_checkpoint, device)
+    model = KFold.from_pretrained(
         args.model_path,
         device=device,
         cache_dir=args.cache_dir,
@@ -120,6 +141,9 @@ def _worker(
     )
     runner = KFoldRunner(model, cache_dir=args.cache_dir, verbose=False)
     for query, seed, output in jobs:
+        job_dir = output.parent
+        apo_dir = job_dir.parent if args.share_apo_seeds is not None else job_dir
+        query = _load_prepared_query(query, apo_dir)
         apos, priors = runner.load_apo_and_prior(query)
         if args.share_apo_seeds is not None:
             rng = random.Random(seed)
@@ -137,7 +161,7 @@ def _worker(
             "query": query.name,
             "seed": seed,
             "num_recycles": args.num_recycles,
-            "model_path": model_reference,
+            "model_path": str(args.model_path),
             "affinity_checkpoint_sha256": args.affinity_checkpoint_sha256,
             **scores,
         }

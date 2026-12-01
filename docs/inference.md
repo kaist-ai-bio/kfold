@@ -127,15 +127,15 @@ The default `--stage all` prepares apos and predicts complexes.
 | Option | Default | Description |
 | --- | --- | --- |
 | `-i`, `--input` | Required | Query JSON/YAML file or directory. |
-| `-o`, `--out-dir` | Required | Output directory; prepared inputs for `--stage complex`. |
-| `--stage` | `all` | Both stages (`all`), apo preparation (`apo`), or prediction from prepared inputs (`complex`). |
+| `-o`, `--out-dir` | Required | Output directory containing the prepared inputs for the `complex` and `affinity` stages. |
+| `--stage` | `all` | Prepare apo structures and predict complexes (`all`), prepare apo structures only (`apo`), predict complex structures (`complex`), or predict protein–ligand binding affinity (`affinity`). |
 | `--seeds` | `1` | One or more unique positive complex inference seeds. |
 | `--apo-config` | Built-in defaults | YAML settings for apo batching and AtlasFold sampling. |
 | `--num-apos` | `1` | Generated apos per protein entry per inference seed without shared seeds (1–5). |
 | `--share-apo-seeds` | Off | Unique positive AtlasFold seeds for generating an apo ensemble shared across inference seeds. |
 | `--num-shared-apos` | `5` | Maximum apo candidates used per protein entry with shared seeds (1–5). |
 | `--num-samples` | `5` | Complex predictions per query/seed. |
-| `--num-recycles` | `10` | Model recycling iterations. |
+| `--num-recycles` | `10` / `3` | Model recycling iterations. `3` for affinity prediction.|
 | `--num-steps` | `100` | Diffusion steps. |
 | `--kernel` | `auto` | Backend for K-Fold and AtlasFold apo preparation: `auto`, `triton`, `cuequiv`, or `torch`; `auto` prefers Triton, then cuEquivariance, then PyTorch. |
 | `--gpu-ids` | `0` | Unique non-negative visible CUDA device IDs. |
