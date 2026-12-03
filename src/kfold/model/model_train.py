@@ -389,7 +389,6 @@ class KFoldForTrain(KFold):
         z_conf = apo_output.confidence_pair
         lm_conf = apo_output.confidence_single
         apo_context = apo_output.context
-        self.last_apo_mix_assignments = apo_output.assignments
         apo_relation = self.apo_repr_mix.confidence_relation
 
         if train_trunk:
@@ -518,7 +517,6 @@ class KFoldForTrain(KFold):
         z_conf = apo_output.confidence_pair
         lm_conf = apo_output.confidence_single
         apo_context = apo_output.context
-        self.last_apo_mix_assignments = apo_output.assignments
         apo_relation = self.apo_repr_mix.confidence_relation
 
         # Distogram head
@@ -546,9 +544,6 @@ class KFoldForTrain(KFold):
             apo_relation=apo_relation,
             apo_context=apo_context,
         )
-        dict_out["apo_utility"] = {
-            "scores": self.apo_repr_mix.apo_selector(f_input, apo_context, s_inputs),
-        }
         # Remove batch dimension from outputs for validation
         dict_out = {
             k: {kk: vv.squeeze(0) for kk, vv in v.items()} for k, v in dict_out.items()

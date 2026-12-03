@@ -87,12 +87,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "(1–5; default: 5).",
     )
     parser.add_argument(
-        "--max-apo-combinations",
-        type=int,
-        default=3,
-        help="Maximum complex apo combinations for a representation-mixing (default: 3).",
-    )
-    parser.add_argument(
         "--num-samples",
         type=int,
         default=5,
@@ -254,8 +248,6 @@ def _load_queries(args: argparse.Namespace) -> list[Query]:
     for name in ("num_apos", "num_shared_apos"):
         if not 1 <= getattr(args, name) <= 5:
             raise ValueError(f"--{name.replace('_', '-')} must be between 1 and 5.")
-    if args.max_apo_combinations is not None and args.max_apo_combinations < 1:
-        raise ValueError("--max-apo-combinations must be positive")
     if args.num_recycles is None:
         args.num_recycles = 3 if args.stage == "affinity" else 10
     for name in ("num_samples", "num_recycles", "num_steps"):

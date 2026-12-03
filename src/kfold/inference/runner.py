@@ -410,8 +410,6 @@ class KFoldRunner:
         num_recycles: int = 10,
         num_steps: int = 100,
         compute_affinity: bool = False,
-        apo_adapter: bool = False,
-        max_apo_combinations: int | None = None,
         return_embeddings: bool = False,
         return_trajectory: bool = False,
         return_distogram: bool = False,
@@ -435,8 +433,6 @@ class KFoldRunner:
             Number of model recycling iterations.
         num_steps : int
             Number of diffusion sampling steps.
-        apo_adapter : bool
-            Run additional apo trunks and mix their representations.
         compute_affinity : bool
             Predict affinity for a single protein–ligand query.
             Unsupported queries emit a warning and continue folding without affinity.
@@ -507,8 +503,6 @@ class KFoldRunner:
             num_samples=num_samples,
             num_recycles=num_recycles,
             num_steps=num_steps,
-            max_apo_combinations=max_apo_combinations,
-            apo_adapter=apo_adapter,
             compute_affinity=compute_affinity,
             return_embeddings=return_embeddings,
             return_trajectory=return_trajectory,
@@ -533,8 +527,6 @@ class KFoldRunner:
         num_recycles: int = 10,
         num_steps: int = 100,
         compute_affinity: bool = False,
-        apo_adapter: bool = False,
-        max_apo_combinations: int | None = None,
         return_embeddings: bool = False,
         return_distogram: bool = False,
         return_trajectory: bool = False,
@@ -558,8 +550,6 @@ class KFoldRunner:
         compute_affinity : bool
             Predict affinity for a single protein–ligand query.
             Unsupported queries emit a warning and continue folding without affinity.
-        apo_adapter : bool
-            Run additional apo trunks and mix their representations.
         return_embeddings : bool
             Include shared single and pair embeddings.
         return_distogram : bool
@@ -619,8 +609,6 @@ class KFoldRunner:
                 num_recycles=num_recycles,
                 num_steps=num_steps,
                 num_samples=num_samples,
-                max_apo_combinations=max_apo_combinations,
-                apo_adapter=apo_adapter,
                 mode="structure+affinity" if compute_affinity else "structure",
                 return_embeddings=return_embeddings,
                 return_distogram=return_distogram,
@@ -685,13 +673,8 @@ class KFoldRunner:
                 "seed": seed,
                 "num_samples": num_samples,
                 "num_recycles": num_recycles,
-                "max_apo_combinations": max_apo_combinations,
-                "apo_adapter": apo_adapter,
+                "use_apo_adapter": self.model.use_apo_adapter,
                 "compute_affinity": compute_affinity,
-                "apo_trunk_recycles": 2,
-                "apo_mix_assignments": getattr(
-                    self.model, "last_apo_mix_assignments", None
-                ),
                 "num_steps": num_steps,
                 "use_struct_encoder": self.model.prot_struct_encoder is not None,
                 "use_rna_encoder": self.model.rna_seq_encoder is not None,

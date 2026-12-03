@@ -23,42 +23,11 @@ class ScoredApoCombinations(TypedDict):
     s_inputs: torch.Tensor  # (1, N, C)
 
 
-class SelectedApoCombinations(TypedDict):
-    """Top-ranked subset, with indices into the original scored pool."""
-
-    branches: list[FoldingInput]
-    valid: torch.Tensor  # (1, K_selected)
-    assignments: list[list[dict[int, int]]]
-    indices: torch.Tensor  # (1, K_selected)
-
-
-def select_scored_combinations(
-    scored: ScoredApoCombinations, top_k: int
-) -> SelectedApoCombinations | None:
-    """Keep top-K finite B=1 assignments; None requests the normal fallback."""
-    if top_k < 1:
-        raise ValueError("apo_selection_top_k must be positive")
-    valid = scored["valid"][0] & torch.isfinite(scored["scores"][0])
-    available = valid.nonzero().flatten()
-    if not available.numel():
-        return None
-    order = scored["scores"][0, available].argsort(descending=True, stable=True)
-    chosen = available[order[:top_k]]
-    indices = chosen.tolist()
-    return {
-        "branches": [scored["branches"][i] for i in indices],
-        "valid": scored["valid"][:, chosen],
-        "assignments": [[scored["assignments"][0][i] for i in indices]],
-        "indices": chosen[None],
-    }
-
-
 @torch.no_grad()
 def score_apo_combinations(
     model,
     f: FoldingInput,
     structure_features: dict[str, torch.Tensor],
-    max_combinations: int = 3,
 ) -> ScoredApoCombinations:
     """Score B=1 apo combinations using already encoded structure features.
 
@@ -69,8 +38,6 @@ def score_apo_combinations(
     """
     if f.batch_size != 1:
         raise ValueError("Apo combination scoring currently requires batch_size=1")
-    if max_combinations < 1:
-        raise ValueError("max_combinations must be positive")
     selector = model.apo_repr_mix.apo_selector
 
     devices = (
@@ -81,7 +48,7 @@ def score_apo_combinations(
     # Pool sampling and any feature-module dropout must not consume the caller's
     # generation RNG stream. No training-time routing is performed here.
     with torch.random.fork_rng(devices=devices):
-        branches, valid, assignments = make_apo_branches(f, max_combinations)
+        branches, valid, assignments = make_apo_branches(f, 3)
         s_inputs, _ = model.input_embedder(f)
         s_inputs = s_inputs.detach()
         taps = [

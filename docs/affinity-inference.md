@@ -52,6 +52,8 @@ The benchmarks below use the following inference settings.
 | RNA encoder | no effect |
 | Apo adapter | no effect |
 
+The optional `--enable-apo-adapter` flag affects complex structure prediction, but does not change affinity scores in either mode.
+
 ```bash
 # Structures and affinity
 kfold --input query.yaml --out-dir predictions --seeds 1 --affinity \

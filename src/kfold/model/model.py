@@ -106,6 +106,9 @@ class KFoldConfig:
         default_factory=AffinityHeadConfig
     )
 
+    # Inference behavior
+    use_apo_adapter: bool = False
+
     # For training
     diffusion_conditioning_drop_rate: float = 0.0
     confidence_conditioning_drop_rate: float = 0.0
@@ -170,6 +173,7 @@ class KFold(torch.nn.Module):
         self.channel_z: int = config.channel_z
         self.lm_dropout: float = config.lm_dropout
         self.cpu_offload: bool = False
+        self.use_apo_adapter: bool = getattr(config, "use_apo_adapter", False)
         self.apo_repr_mix_config = resolve_config(
             ApoReprMixConfig, getattr(config, "apo_repr_mix", None)
         )
@@ -328,10 +332,6 @@ class KFold(torch.nn.Module):
         return_traj: bool = False,
         *,
         mode: str = "structure",
-        max_apo_combinations: int | None = None,
-        apo_selection_top_k: int | None = None,
-        apo_selection_pool_size: int = 32,
-        apo_adapter: bool = False,
     ) -> dict[str, dict[str, torch.Tensor]]:
         """Run KFold structure prediction from a fully prepared input.
 
@@ -342,11 +342,9 @@ class KFold(torch.nn.Module):
         num_recycles : int
             Number of recycling cycles in trunk.
         num_steps : int
-            Number of diffusion steps for training.
+            Number of diffusion sampling steps.
         num_samples : int
-            Number of diffusion samples for training.
-        apo_adapter : bool
-            Run additional apo trunks and mix their representations.
+            Number of diffusion samples.
 
         Returns
         -------
@@ -384,10 +382,6 @@ class KFold(torch.nn.Module):
                 return_distogram=return_distogram,
                 return_traj=return_traj,
                 predict_affinity=predict_affinity,
-                max_apo_combinations=max_apo_combinations,
-                apo_selection_top_k=apo_selection_top_k,
-                apo_selection_pool_size=apo_selection_pool_size,
-                apo_adapter=apo_adapter,
             )
         elif mode == "affinity_only":
             model_out = self.predict_affinity(
@@ -420,12 +414,8 @@ class KFold(torch.nn.Module):
         return_distogram: bool = False,
         return_traj: bool = False,
         predict_affinity: bool = False,
-        max_apo_combinations: int | None = None,
-        apo_selection_top_k: int | None = None,
-        apo_selection_pool_size: int = 32,
-        apo_adapter: bool = False,
     ) -> dict[str, dict[str, torch.Tensor]]:
-        """Forward pass of KFold model for model training.
+        """Predict structures and confidence, optionally with affinity.
 
         Parameters
         ----------
@@ -434,9 +424,9 @@ class KFold(torch.nn.Module):
         num_recycles : int
             Number of recycling cycles in trunk.
         num_steps : int
-            Number of diffusion steps for training.
+            Number of diffusion sampling steps.
         num_samples : int
-            Number of diffusion samples for training.
+            Number of diffusion samples.
         return_embeddings : bool, optional
             Whether to return intermediate sequence and structure embeddings.
         return_distogram : bool, optional
@@ -445,8 +435,6 @@ class KFold(torch.nn.Module):
             Whether to return sampling trajectories.
         predict_affinity : bool
             Predict affinity from the trunk before apo-representation mixing.
-        apo_adapter : bool
-            Run additional apo trunks and mix their representations.
 
         Returns
         -------
@@ -467,24 +455,6 @@ class KFold(torch.nn.Module):
             )
 
         encoded = self.encode_input(f_input)
-        preselected = None
-        if apo_selection_top_k is not None:
-            from kfold.model.modules.apo_selection import (
-                score_apo_combinations,
-                select_scored_combinations,
-            )
-
-            scored = score_apo_combinations(
-                self, f_input, encoded.apo_features, apo_selection_pool_size
-            )
-            preselected = select_scored_combinations(scored, apo_selection_top_k)
-            self.last_apo_selection_assignments = scored["assignments"]
-            dict_out["apo_selection"] = {
-                "pool_scores": scored["scores"],
-                "selected_indices": preselected["indices"]
-                if preselected is not None
-                else torch.empty(1, 0, device=f_input.device, dtype=torch.long),
-            }
 
         # Trunk with recycling
         s_inputs, s_lm, z = self.run_trunk(f_input, num_recycles, encoded.lm_single)
@@ -500,15 +470,12 @@ class KFold(torch.nn.Module):
             encoded,
             z,
             num_recycles,
-            max_apo_combinations,
-            preselected=preselected,
-            apo_adapter=apo_adapter,
+            apo_adapter=self.use_apo_adapter,
         )
         z = apo_output.structure_pair
         lm_conf = apo_output.confidence_single
         z_conf = apo_output.confidence_pair
         apo_context = apo_output.context
-        self.last_apo_mix_assignments = apo_output.assignments
 
         if return_embeddings:
             dict_out["trunk"] = {
@@ -585,9 +552,7 @@ class KFold(torch.nn.Module):
         return out
 
     @torch.no_grad()
-    def score_apo_combinations(
-        self, f_input: FoldingInput, *, max_combinations: int = 3
-    ) -> ScoredApoCombinations:
+    def score_apo_combinations(self, f_input: FoldingInput) -> ScoredApoCombinations:
         """Encode structures and score a B=1 pool without a sequence LM or trunk."""
         from kfold.model.modules.apo_selection import score_apo_combinations
 
@@ -599,7 +564,7 @@ class KFold(torch.nn.Module):
         )
         with torch.random.fork_rng(devices=devices):
             _, structure_features = self.encode_structure(f_input)
-        return score_apo_combinations(self, f_input, structure_features, max_combinations)
+        return score_apo_combinations(self, f_input, structure_features)
 
     @torch.no_grad()
     def collect_apo_features(
@@ -736,6 +701,7 @@ class KFold(torch.nn.Module):
         cache_dir: str | pathlib.Path | None = None,
         use_struct_encoder: bool = True,
         use_rna_encoder: bool = True,
+        use_apo_adapter: bool = False,
         cpu_offload: bool = False,
         kernel_backend: str = "auto",
     ) -> Self:
@@ -755,6 +721,8 @@ class KFold(torch.nn.Module):
         use_rna_encoder : bool, optional
             Whether to use the RNA sequence encoder. Default is True.
             NOTE: Only disable this if RNA sequences are not present in the input.
+        use_apo_adapter : bool, optional
+            Run additional apo trunks and mix their representations. Default is False.
         cpu_offload : bool, optional
             Keep the protein structure backbone encoder and RNA sequence encoder
             on CPU between inference calls. Move each to the input device only
@@ -786,6 +754,7 @@ class KFold(torch.nn.Module):
             config_path = repo_path / "config.yaml"
 
         config = OmegaConf.load(config_path)
+        config.use_apo_adapter = use_apo_adapter
         if not use_struct_encoder:
             config.protein_structure_encoder = None
         if not use_rna_encoder:

@@ -13,7 +13,6 @@ from kfold.model.modules.apo_features import (
     make_apo_branches,
     select_apo_structure_features,
 )
-from kfold.model.modules.apo_selection import SelectedApoCombinations
 
 
 @dataclass
@@ -33,7 +32,6 @@ class ApoOutput:
     confidence_pair: torch.Tensor
     confidence_single: torch.Tensor
     context: ApoContext
-    assignments: list[list[dict[int, int]]] | None = None
     rollout: ApoRollout | None = None  # Present only for relation-adapter training.
 
 
@@ -135,10 +133,8 @@ def run_apo_joint(
     encoded: EncoderOutput,
     z: torch.Tensor,
     num_recycles: int,
-    max_combinations: int | None = None,
     *,
     training: bool = False,
-    preselected: SelectedApoCombinations | None = None,
     apo_adapter: bool = True,
 ) -> ApoOutput:
     """Select apo assignments and dispatch to the adapter ON or OFF path.
@@ -147,9 +143,7 @@ def run_apo_joint(
     Extra feature/trunk work never advances the generation RNG.
     """
     config = model.apo_repr_mix_config
-    cap = config.max_combinations if max_combinations is None else max_combinations
-    if cap < 1:
-        raise ValueError("max_combinations must be positive")
+    cap = config.max_combinations if training else 3
     if training and not apo_adapter:
         raise ValueError("Skipping apo trunks is inference-only")
     devices = (
@@ -159,23 +153,16 @@ def run_apo_joint(
     )
     with torch.random.fork_rng(devices=devices):
         with torch.no_grad():
-            if preselected is None:
-                branches, valid, assignments = make_apo_branches(
-                    f, cap, config.train_max_apo if training else None
-                )
-            else:
-                if training:
-                    raise ValueError("Apo preselection is inference-only")
-                branches = preselected["branches"]
-                valid = preselected["valid"]
-                assignments = preselected["assignments"]
+            branches, valid, assignments = make_apo_branches(
+                f, cap, config.train_max_apo if training else None
+            )
             branch_features = [
                 select_apo_structure_features(f, encoded.apo_features, assignments, index)
                 for index in range(len(branches))
             ]
         selected = ApoBranches(branches, valid, branch_features)
         if apo_adapter:
-            result = run_adapter(
+            return run_adapter(
                 model,
                 f,
                 encoded,
@@ -185,7 +172,4 @@ def run_apo_joint(
                 num_recycles if training else 2,
                 training=training,
             )
-        else:
-            result = run_single(model, f, encoded, z, selected, devices)
-        result.assignments = assignments
-        return result
+        return run_single(model, f, encoded, z, selected, devices)
