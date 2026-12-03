@@ -87,14 +87,23 @@ def is_apo_prepared(query: Query, save_dir: Path) -> bool:
 def _save_pdb_ensemble(paths: list[Path], save_path: Path) -> None:
     """Combine provided structures into one PDB with consecutive model numbers."""
     ensemble = gemmi.Structure()
+    metadata = []
     for path in paths:
         for model in read_gemmi_structure(path):
+            metadata.append(
+                {
+                    "model": len(ensemble) + 1,
+                    "source": str(path),
+                    "source_model": model.num,
+                }
+            )
             model = model.clone()
             model.num = len(ensemble) + 1
             ensemble.add_model(model)
     if not len(ensemble):
         raise ValueError(f"Cannot save an empty ensemble to {save_path}.")
     ensemble.write_pdb(str(save_path))
+    save_path.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 
 def dry_run(args: argparse.Namespace, queries: list[Query]) -> None:
@@ -353,9 +362,7 @@ def _worker(
                             save_dir = args.out_dir / item.query_name
                             if seed is not None:
                                 save_dir /= f"{item.query_name}_seed-{seed}"
-                            save_apo_and_prior(
-                                result.apos, result.priors, save_dir, item.sequence_index
-                            )
+                            save_apo_and_prior(result, save_dir, item.sequence_index)
                             (save_dir / "apo" / f"{item.output_prefix}.done").touch()
                         completed += 1
                         logger.info(

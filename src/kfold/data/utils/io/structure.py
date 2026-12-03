@@ -57,10 +57,11 @@ def read_gemmi_structure(path: str | Path) -> gemmi.Structure:
     return gemmi.read_pdb(str(path))
 
 
-def _read_protein_chain(raw_chain: gemmi.Chain) -> tuple[str, np.ndarray]:
-    """Read one gemmi chain as atom37 protein coordinates."""
+def _read_protein_chain(raw_chain: gemmi.Chain) -> tuple[str, np.ndarray, np.ndarray]:
+    """Read one gemmi chain as atom37 coordinates and B-factors."""
     L = len(raw_chain)
     coords = np.full((L, 37, 3), np.nan, dtype=np.float32)
+    b_factors = np.full((L, 37), np.nan, dtype=np.float32)
     aa_list: list[str] = []
     for res_i, res in enumerate(raw_chain):
         res: gemmi.Residue
@@ -75,8 +76,9 @@ def _read_protein_chain(raw_chain: gemmi.Chain) -> tuple[str, np.ndarray]:
             aidx = atom37_order.get(atom_name, None)
             if aidx is not None:
                 coords[res_i, aidx] = atom.pos.tolist()
+                b_factors[res_i, aidx] = atom.b_iso
     sequence = "".join(aa_list)
-    return sequence, coords
+    return sequence, coords, b_factors
 
 
 def read_protein_structure(path: str | Path) -> tuple[str, np.ndarray]:
@@ -97,7 +99,8 @@ def read_protein_structure(path: str | Path) -> tuple[str, np.ndarray]:
 
     structure = read_gemmi_structure(path)
     raw_chain = structure[0].subchains()[0]
-    return _read_protein_chain(raw_chain)
+    sequence, coords, _ = _read_protein_chain(raw_chain)
+    return sequence, coords
 
 
 def read_protein_multimer_structure(path: str | Path) -> dict[str, dict]:
@@ -112,7 +115,7 @@ def read_protein_multimer_structure(path: str | Path) -> dict[str, dict]:
         if len(raw_chain) == 0:
             continue
         chain_id = raw_chain.name
-        sequence, coords = _read_protein_chain(raw_chain)
+        sequence, coords, _ = _read_protein_chain(raw_chain)
         chains[chain_id] = {
             "seq": sequence,
             "coords": coords,
