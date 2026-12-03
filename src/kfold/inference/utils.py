@@ -20,6 +20,7 @@ from pathlib import Path
 import gemmi
 import numpy as np
 from atlasfold.common import residue_constants
+from atlasfold.common.protein import Protein
 from numpy.typing import NDArray
 
 from kfold.constants.atom import protein_atom37
@@ -41,25 +42,26 @@ _ATOM37_TO_ATOM14 = np.array(
 
 
 def atom14_to_atom37(
-    sequence: str, coordinates: NDArray[np.float32]
-) -> NDArray[np.float32]:
-    """Convert one AtlasFold (L, 14, 3) array to KFold (L, 37, 3).
-
-    Returns FP32 coordinates with NaN for absent atoms. The lookup table is
-    built once; NumPy copies all residue/atom coordinates in one indexed gather.
-    """
-    if coordinates.shape != (len(sequence), 14, 3):
-        raise ValueError("Expected atom14 coordinates with shape (len(sequence), 14, 3).")
-    # Gather coordinates in atom37 order and mask atoms absent from atom14.
+    chain: Protein,
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    """Convert AtlasFold coordinates and B-factors to atom37 order."""
     residue_types = np.array(
-        [residue_constants.restype_orders[aa] for aa in sequence], dtype=np.intp
+        [residue_constants.restype_orders[aa] for aa in chain.sequence], dtype=np.intp
     )
     atom_indices = _ATOM37_TO_ATOM14[residue_types]
-    atom37 = coordinates[np.arange(len(sequence))[:, None], atom_indices].astype(
+    residue_indices = np.arange(len(chain.sequence))[:, None]
+    coordinates = chain.coordinates[residue_indices, atom_indices].astype(
         np.float32, copy=False
     )
-    atom37[atom_indices == -1] = np.nan
-    return atom37
+    # AtlasFold accepts both per-residue and per-atom B-factors.
+    b_factors = chain.b_factors
+    if b_factors.ndim == 1:
+        b_factors = np.broadcast_to(b_factors[:, None], chain.coordinates.shape[:2])
+    b_factors = b_factors[residue_indices, atom_indices].astype(np.float32, copy=False)
+    absent = atom_indices == -1
+    coordinates[absent] = np.nan
+    b_factors[absent] = np.nan
+    return coordinates, b_factors
 
 
 def align_sequences(
@@ -103,14 +105,16 @@ def align_sequences(
 
 
 def write_protein_pdbs(
-    models: Iterable[list[tuple[str, NDArray[np.float32]]]], path: Path
+    models: Iterable[list[tuple[str, NDArray[np.float32], NDArray[np.float32]]]],
+    path: Path,
 ) -> None:
     """Write protein candidates from atom37 coordinates as a PDB ensemble.
 
     Parameters
     ----------
     models : iterable of list of tuple
-        Models in candidate order, each containing (sequence, coordinates) chains.
+        Models in candidate order, each containing chains with a sequence,
+        atom37 coordinates, and atom37 B-factors.
     path : Path
         Destination PDB file. Its parent directory must exist.
     """
@@ -118,22 +122,24 @@ def write_protein_pdbs(
     structure = gemmi.Structure()
     for model_number, chains in enumerate(models, start=1):
         model = gemmi.Model(model_number)
-        for chain_index, (sequence, coordinates) in enumerate(chains):
+        for chain_index, (sequence, coordinates, b_factors) in enumerate(chains):
             chain = gemmi.Chain(chr(ord("A") + chain_index))
-            for position, (aa, atom_coords) in enumerate(
-                zip(sequence, coordinates, strict=True), start=1
+            for position, (aa, atom_coords, atom_b_factors) in enumerate(
+                zip(sequence, coordinates, b_factors, strict=True), start=1
             ):
                 residue = gemmi.Residue()
                 residue.name = protein_one_letter_to_residue_name[aa].name
                 residue.seqid = gemmi.SeqId(position, " ")
-                for name, xyz in zip(protein_atom37, atom_coords, strict=True):
+                for name, xyz, b_factor in zip(
+                    protein_atom37, atom_coords, atom_b_factors, strict=True
+                ):
                     if not np.isfinite(xyz).all():
                         continue
                     atom = gemmi.Atom()
                     atom.name = name
                     atom.element = gemmi.Element(name[0])
                     atom.pos = gemmi.Position(*xyz.tolist())
-                    atom.b_iso = 0.0
+                    atom.b_iso = float(b_factor)
                     residue.add_atom(atom)
                 if len(residue):
                     chain.add_residue(residue)

@@ -120,11 +120,12 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
         )
         logger.info(
             "Starting complex inference: seeds=%s, num_samples=%d, "
-            "num_recycles=%d, num_steps=%d.",
+            "num_recycles=%d, num_steps=%d, affinity=%s.",
             args.seeds,
             args.num_samples,
             args.num_recycles,
             args.num_steps,
+            args.affinity,
         )
         for _, _, job_dir in pending:
             (job_dir / "done.txt").unlink(missing_ok=True)
@@ -151,9 +152,8 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
             "seeds": args.seeds,
             "num_samples": args.num_samples,
             "num_recycles": args.num_recycles,
-            "max_apo_combinations": args.max_apo_combinations,
-            "apo_adapter": args.enable_apo_adapter,
-            "apo_trunk_recycles": 2,
+            "use_apo_adapter": args.enable_apo_adapter,
+            "compute_affinity": args.affinity and query.supports_affinity,
             "model_path": args.model_path,
             "num_steps": args.num_steps,
             "use_struct_encoder": not args.disable_struct_encoder,
@@ -271,6 +271,7 @@ def _worker(
             cache_dir=args.cache_dir,
             use_struct_encoder=not args.disable_struct_encoder,
             use_rna_encoder=not args.disable_rna_encoder,
+            use_apo_adapter=args.enable_apo_adapter,
             cpu_offload=args.cpu_offload,
             kernel_backend=args.kernel_backend,
         )
@@ -318,8 +319,7 @@ def _worker(
                 seed=seed,
                 num_samples=args.num_samples,
                 num_recycles=args.num_recycles,
-                max_apo_combinations=args.max_apo_combinations,
-                apo_adapter=args.enable_apo_adapter,
+                compute_affinity=args.affinity,
                 num_steps=args.num_steps,
                 return_trajectory=args.save_trajectory,
                 return_embeddings=args.save_embeddings,
@@ -340,6 +340,14 @@ def _worker(
                 scores["plddt"],
                 scores["ranking_score"],
             )
+            if result.affinity is not None:
+                logger.info(
+                    "Affinity: p_activity=%.3f, binary_logit=%.3f, "
+                    "binding_probability=%.3f.",
+                    result.affinity["p_activity"],
+                    result.affinity["binary_logit"],
+                    result.affinity["binding_probability"],
+                )
             # Save outputs before marking the query/seed job complete.
             logger.info("Saving started.")
             stage_start = perf_counter()

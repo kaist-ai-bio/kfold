@@ -127,20 +127,22 @@ The default `--stage all` prepares apos and predicts complexes.
 | Option | Default | Description |
 | --- | --- | --- |
 | `-i`, `--input` | Required | Query JSON/YAML file or directory. |
-| `-o`, `--out-dir` | Required | Output directory; prepared inputs for `--stage complex`. |
-| `--stage` | `all` | Both stages (`all`), apo preparation (`apo`), or prediction from prepared inputs (`complex`). |
+| `-o`, `--out-dir` | Required | Output directory containing the prepared inputs for the `complex` and `affinity` stages. |
+| `--stage` | `all` | Prepare apo structures and predict complexes (`all`), prepare apo structures only (`apo`), predict complex structures (`complex`), or predict protein–ligand binding affinity only (`affinity`). |
+| `--affinity` | Off | Also predict and log protein–ligand binding affinity. See [affinity inference](affinity-inference.md). |
 | `--seeds` | `1` | One or more unique positive complex inference seeds. |
 | `--apo-config` | Built-in defaults | YAML settings for apo batching and AtlasFold sampling. |
 | `--num-apos` | `1` | Generated apos per protein entry per inference seed without shared seeds (1–5). |
 | `--share-apo-seeds` | Off | Unique positive AtlasFold seeds for generating an apo ensemble shared across inference seeds. |
 | `--num-shared-apos` | `5` | Maximum apo candidates used per protein entry with shared seeds (1–5). |
 | `--num-samples` | `5` | Complex predictions per query/seed. |
-| `--num-recycles` | `10` | Model recycling iterations. |
+| `--num-recycles` | `10` / `3` | Model recycling iterations. `10` for folding, including `--affinity`; `3` for affinity-only prediction. |
 | `--num-steps` | `100` | Diffusion steps. |
 | `--kernel` | `auto` | Backend for K-Fold and AtlasFold apo preparation: `auto`, `triton`, `cuequiv`, or `torch`; `auto` prefers Triton, then cuEquivariance, then PyTorch. |
 | `--gpu-ids` | `0` | Unique non-negative visible CUDA device IDs. |
 | `--disable-struct-encoder` | Off | Disable the protein structure encoder to save memory. |
 | `--disable-rna-encoder` | Off | Disable the RNA encoder; only for queries without RNA. |
+| `--enable-apo-adapter` | Off | Adapt complex structure predictions using apo representations. |
 | `--cpu-offload` | Off | Offload encoders to CPU: less GPU memory, more CPU memory and transfer time. |
 | `--cache-dir` | Hugging Face default | Download cache for model weights and CCD. |
 | `--dry-run` | Off | Validate query files and paths, and report pending jobs. |
@@ -150,7 +152,17 @@ The default `--stage all` prepares apos and predicts complexes.
 | `--save-distogram` | Off | Compute and save distogram arrays. |
 | `--save-trajectory` | Off | Compute and save diffusion trajectories. |
 
+The apo adapter is off by default; `--enable-apo-adapter` may improve structures for some systems at additional runtime cost.
+
+The protein structure encoder is enabled by default and can improve final complex structures, particularly for antibody–antigen systems.
+Use `--disable-struct-encoder` to reduce memory use and runtime, or `--cpu-offload` to retain it with lower GPU memory use.
+Disabling it retains apo coordinates and also works for affinity-only prediction, but may change scores.
+
 ### Sampling
+
+The default settings are suitable for most systems.
+For additional compute, increase seeds; structure prediction generally does not need more than 10 recycles.
+For faster structure prediction, we recommend `--num-recycles 3`.
 
 Use `--seeds` for independent runs and `--num-samples` for the number of predictions per seed:
 
@@ -209,7 +221,8 @@ To provide different structures for chains with the same sequence, put them in s
 ### Protein pairs
 
 Use `protein_pair` for two proteins whose relative positions are preserved in the starting structure, such as the heavy and light chains of a Fab.
-Pair structures are generated automatically with AtlasFold-Multimer, or you can provide your own.
+Pair structures are generated automatically with AtlasFold-Multimer (AtlasFold-M), or you can provide your own.
+For antibody–antigen prediction with a Fab, group the heavy and light chains in one `protein_pair` entry and specify the antigen as a separate `protein` entry.
 
 | Field | Required | Description |
 | --- | --- | --- |
@@ -323,7 +336,11 @@ Selecting a subset leaves the prior ensemble unchanged.
 
 ### Providing apo structures
 
-Use `apo` to provide experimental structures or predictions from tools such as AlphaFold2:
+Use `apo` to provide experimental structures or predictions from other tools.
+For example, use AlphaFold2 when MSA-free AtlasFold predictions are unsatisfactory, or provide a known bound conformation of the target.
+
+For more extensive conformational exploration, provide selected [BioEmu](https://github.com/microsoft/bioemu) or [BioEmu2](https://github.com/microsoft/bioemu2) samples as an apo ensemble; accuracy gains depend on the system.
+Export trajectory frames as PDB or mmCIF files before using them.
 
 ```yaml
 name: provided_apo
@@ -336,6 +353,7 @@ sequences:
 ```
 
 List one or more PDB or mmCIF files under `apo`.
+Provide a contiguous sequence match rather than partial template matches: query 1–34 → structure 5–38 is suitable; query 5–10, 11–16 → structure 1–6, 8–13 is not.
 Relative paths are resolved from the query file's directory.
 If a file contains multiple models, each model is included as an apo candidate.
 Provided structures replace automatic generation for that entry.

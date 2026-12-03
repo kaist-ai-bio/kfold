@@ -15,6 +15,7 @@
 """Load, predict, and save apo structures independently of K-Fold."""
 
 import gc
+import json
 import logging
 from collections.abc import Iterator
 from dataclasses import dataclass, field, fields, replace
@@ -132,6 +133,7 @@ class ApoConfig:
 class ApoChain:
     sequence: str
     coordinates: NDArray[np.float32]  # (L, 37, 3)
+    b_factors: NDArray[np.float32]  # (L, 37)
     bb_tokens: NDArray[np.int64] | None = None  # (L,)
     fa_tokens: NDArray[np.int64] | None = None  # (L,)
 
@@ -149,6 +151,7 @@ class ApoPrediction:
     name: str
     apos: list[ApoChain] | list[ApoMultimer]
     priors: list[ApoChain] | list[ApoMultimer]
+    metadata: list[dict]  # One record per prior in ranked order.
 
 
 def apo_output_prefix(sequence_index: int, *, multimer: bool) -> str:
@@ -159,8 +162,7 @@ def apo_output_prefix(sequence_index: int, *, multimer: bool) -> str:
 
 
 def save_apo_and_prior(
-    apos: list[ApoChain] | list[ApoMultimer],
-    priors: list[ApoChain] | list[ApoMultimer],
+    result: ApoPrediction,
     out_dir: Path,
     sequence_index: int,
 ) -> tuple[Path, Path]:
@@ -168,10 +170,8 @@ def save_apo_and_prior(
 
     Parameters
     ----------
-    apos : list[ApoChain] | list[ApoMultimer]
-        Apo predictions in model order.
-    priors : list[ApoChain] | list[ApoMultimer]
-        Prior predictions in model order.
+    result : ApoPrediction
+        Ranked apo and prior predictions with AtlasFold confidence metadata.
     out_dir : Path
         Query/seed output directory.
     sequence_index : int
@@ -183,6 +183,7 @@ def save_apo_and_prior(
         Absolute paths to the saved apo and prior PDB files.
     """
     # Validate ensembles and resolve their shared output naming.
+    apos, priors = result.apos, result.priors
     if not apos or not priors:
         raise ValueError("Cannot save an empty apo/prior ensemble.")
     prefix = apo_output_prefix(sequence_index, multimer=isinstance(apos[0], ApoMultimer))
@@ -190,25 +191,35 @@ def save_apo_and_prior(
     apo_dir.mkdir(parents=True, exist_ok=True)
     paths = (apo_dir / f"{prefix}_apo.pdb", apo_dir / f"{prefix}_prior.pdb")
     # Convert candidates into PDB models, preserving paired chains together.
-    for predictions, path in zip((apos, priors), paths, strict=True):
+    apo_metadata = [record for record in result.metadata if record["rank_in_seed"] == 1]
+    for predictions, records, path in zip(
+        (apos, priors), (apo_metadata, result.metadata), paths, strict=True
+    ):
         models = []
-        for prediction in predictions:
+        metadata = []
+        for prediction, record in zip(predictions, records, strict=True):
+            metadata.append({"model": len(models) + 1, **record})
             if isinstance(prediction, ApoMultimer):
                 chains = (prediction.chain1, prediction.chain2)
             else:
                 chains = (prediction,)
-            models.append([(chain.sequence, chain.coordinates) for chain in chains])
+            models.append(
+                [(chain.sequence, chain.coordinates, chain.b_factors) for chain in chains]
+            )
         write_protein_pdbs(models, path)
+        path.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
     return paths
 
 
 def _load_chain(raw_chain, sequence: str) -> ApoChain:
-    """Read a chain and align its atom37 coordinates to the query sequence."""
-    source_sequence, coordinates = _read_protein_chain(raw_chain)
+    """Align atom37 coordinates and B-factors to the query sequence."""
+    source_sequence, coordinates, b_factors = _read_protein_chain(raw_chain)
     target_indices, source_indices = align_sequences(sequence, source_sequence)
-    aligned = np.full((len(sequence), 37, 3), np.nan, dtype=np.float32)
-    aligned[target_indices] = coordinates[source_indices]
-    return ApoChain(sequence, aligned)
+    aligned_coords = np.full((len(sequence), 37, 3), np.nan, dtype=np.float32)
+    aligned_b_factors = np.full((len(sequence), 37), np.nan, dtype=np.float32)
+    aligned_coords[target_indices] = coordinates[source_indices]
+    aligned_b_factors[target_indices] = b_factors[source_indices]
+    return ApoChain(sequence, aligned_coords, aligned_b_factors)
 
 
 def load_monomer_apo(path: Path, sequence: str) -> list[ApoChain]:
@@ -422,7 +433,7 @@ class ApoRunner:
         for outputs in runner.fold_iter_batch(inputs, seeds=seeds, **config):
             batch = []
             for out in outputs:
-                apos, priors = [], []
+                apos, priors, metadata = [], [], []
                 # Preserve seed order and rank candidates within each seed.
                 for seed in seeds:
                     samples = [
@@ -431,27 +442,25 @@ class ApoRunner:
                     samples.sort(key=lambda sample: -float(sample.ranking_score))
                     # Convert native atom14 predictions into K-Fold atom37 candidates.
                     predictions = []
-                    for sample in samples:
-                        if multimer:
-                            chain1, chain2 = sample.chains
-                            prediction = ApoMultimer(
-                                ApoChain(
-                                    chain1.sequence,
-                                    atom14_to_atom37(chain1.sequence, chain1.coordinates),
-                                ),
-                                ApoChain(
-                                    chain2.sequence,
-                                    atom14_to_atom37(chain2.sequence, chain2.coordinates),
-                                ),
-                            )
-                        else:
-                            prediction = ApoChain(
-                                sample.sequence,
-                                atom14_to_atom37(sample.sequence, sample.coordinates),
-                            )
+                    for rank, sample in enumerate(samples, start=1):
+                        metadata.append(
+                            {
+                                "seed": seed,
+                                "sample_index": sample.sample_index,
+                                "rank_in_seed": rank,
+                                "ranking_score": sample.ranking_score,
+                                "confidence_scores": sample.confidence_scores,
+                            }
+                        )
+                        sample_chains = sample.chains if multimer else (sample,)
+                        chains = []
+                        for chain in sample_chains:
+                            coords, b_factors = atom14_to_atom37(chain)
+                            chains.append(ApoChain(chain.sequence, coords, b_factors))
+                        prediction = ApoMultimer(*chains) if multimer else chains[0]
                         predictions.append(prediction)
                     # Keep the best candidate as apo and all candidates as priors.
                     apos.append(predictions[0])
                     priors.extend(predictions)
-                batch.append(ApoPrediction(out.name, apos, priors))
+                batch.append(ApoPrediction(out.name, apos, priors, metadata))
             yield batch

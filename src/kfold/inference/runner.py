@@ -43,6 +43,7 @@ from kfold.inference.apo_runner import (
 )
 from kfold.inference.data_pipeline import InferenceInput, InputDataPipeline
 from kfold.inference.query import (
+    LigandSequence,
     ProteinPair,
     ProteinSequence,
     Query,
@@ -75,6 +76,7 @@ class FoldingResult:
     embeddings: dict[str, np.ndarray] | None = None
     distogram: dict[str, np.ndarray] | None = None
     trajectory: np.ndarray | None = None
+    affinity: dict[str, float] | None = None
 
     @property
     def num_samples(self) -> int:
@@ -164,6 +166,21 @@ class FoldingResult:
             )
         else:
             (out_dir / f"{name}_seed-{seed}_distogram.npz").unlink(missing_ok=True)
+
+        if self.affinity is not None:
+            (out_dir / "affinity.json").write_text(
+                json.dumps(
+                    {
+                        "query": name,
+                        "seed": seed,
+                        "num_recycles": self.settings["num_recycles"],
+                        **self.affinity,
+                    },
+                    indent=2,
+                    allow_nan=False,
+                )
+                + "\n"
+            )
 
         # A smaller rerun replaces the whole sample set for this query and seed.
         sample_pattern = re.compile(
@@ -392,8 +409,7 @@ class KFoldRunner:
         num_samples: int = 5,
         num_recycles: int = 10,
         num_steps: int = 100,
-        max_apo_combinations: int | None = None,
-        apo_adapter: bool = False,
+        compute_affinity: bool = False,
         return_embeddings: bool = False,
         return_trajectory: bool = False,
         return_distogram: bool = False,
@@ -417,8 +433,9 @@ class KFoldRunner:
             Number of model recycling iterations.
         num_steps : int
             Number of diffusion sampling steps.
-        apo_adapter : bool
-            Run additional apo trunks and mix their representations.
+        compute_affinity : bool
+            Predict affinity for a single protein–ligand query.
+            Unsupported queries emit a warning and continue folding without affinity.
         return_embeddings : bool
             Include shared single and pair embeddings.
         return_trajectory : bool
@@ -486,8 +503,7 @@ class KFoldRunner:
             num_samples=num_samples,
             num_recycles=num_recycles,
             num_steps=num_steps,
-            max_apo_combinations=max_apo_combinations,
-            apo_adapter=apo_adapter,
+            compute_affinity=compute_affinity,
             return_embeddings=return_embeddings,
             return_trajectory=return_trajectory,
             return_distogram=return_distogram,
@@ -510,8 +526,7 @@ class KFoldRunner:
         num_samples: int = 5,
         num_recycles: int = 10,
         num_steps: int = 100,
-        max_apo_combinations: int | None = None,
-        apo_adapter: bool = False,
+        compute_affinity: bool = False,
         return_embeddings: bool = False,
         return_distogram: bool = False,
         return_trajectory: bool = False,
@@ -532,8 +547,9 @@ class KFoldRunner:
             Number of model recycling iterations.
         num_steps : int
             Number of diffusion sampling steps.
-        apo_adapter : bool
-            Run additional apo trunks and mix their representations.
+        compute_affinity : bool
+            Predict affinity for a single protein–ligand query.
+            Unsupported queries emit a warning and continue folding without affinity.
         return_embeddings : bool
             Include shared single and pair embeddings.
         return_distogram : bool
@@ -566,6 +582,15 @@ class KFoldRunner:
         if f_input.is_batched:
             raise ValueError("predict_from_input expects an unbatched FoldingInput.")
 
+        if compute_affinity and not query.supports_affinity:
+            reason = (
+                "the query has no ligand"
+                if not any(isinstance(entry, LigandSequence) for entry in query.sequences)
+                else "affinity requires one protein chain and one noncovalent ligand"
+            )
+            logger.warning("%s: disabling affinity because %s.", query.name, reason)
+            compute_affinity = False
+
         # Transfer features to the model device, retaining unpadded output sizes.
         f_input = f_input.to(self.device)
         n_atoms = struct.num_atoms
@@ -584,8 +609,7 @@ class KFoldRunner:
                 num_recycles=num_recycles,
                 num_steps=num_steps,
                 num_samples=num_samples,
-                max_apo_combinations=max_apo_combinations,
-                apo_adapter=apo_adapter,
+                mode="structure+affinity" if compute_affinity else "structure",
                 return_embeddings=return_embeddings,
                 return_distogram=return_distogram,
                 return_traj=return_trajectory,
@@ -598,6 +622,16 @@ class KFoldRunner:
         summaries, scores = confidence_metrics.summarize_confidence_metrics(
             f_input, struct, out
         )
+
+        affinity = None
+        if "affinity" in out:
+            affinity = {name: value.item() for name, value in out["affinity"].items()}
+            self._log(
+                "Affinity: p_activity=%.3f, binary_logit=%.3f, binding_probability=%.3f.",
+                affinity["p_activity"],
+                affinity["binary_logit"],
+                affinity["binding_probability"],
+            )
 
         # Collect requested auxiliary outputs, trimming padding before transfer.
         embeddings = None
@@ -639,12 +673,8 @@ class KFoldRunner:
                 "seed": seed,
                 "num_samples": num_samples,
                 "num_recycles": num_recycles,
-                "max_apo_combinations": max_apo_combinations,
-                "apo_adapter": apo_adapter,
-                "apo_trunk_recycles": 2,
-                "apo_mix_assignments": getattr(
-                    self.model, "last_apo_mix_assignments", None
-                ),
+                "use_apo_adapter": self.model.use_apo_adapter,
+                "compute_affinity": compute_affinity,
                 "num_steps": num_steps,
                 "use_struct_encoder": self.model.prot_struct_encoder is not None,
                 "use_rna_encoder": self.model.rna_seq_encoder is not None,
@@ -653,5 +683,6 @@ class KFoldRunner:
             embeddings=embeddings,
             distogram=distogram,
             trajectory=trajectory,
+            affinity=affinity,
         )
         return result
