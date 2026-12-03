@@ -7,7 +7,6 @@ the complete predicted candidate, never from relative placement of separate apos
 
 import torch
 from torch import nn
-from torch.utils.checkpoint import checkpoint
 
 from kfold.model.modules.apo_features import APO_SINGLE_CHANNELS, ApoContext, ApoEvidence
 
@@ -99,47 +98,6 @@ class PreApoProjection(nn.Module):
         return h * token_mask[..., None], token_mask
 
 
-class RelationUpdate(nn.Module):
-    """Pair -> candidate-contact token -> pair update; quadratic, not cubic."""
-
-    def __init__(self, hidden, chunk_size):
-        super().__init__()
-        self.chunk_size = chunk_size
-        self.token = nn.Sequential(
-            nn.LayerNorm(2 * hidden),
-            nn.Linear(2 * hidden, hidden),
-            nn.SiLU(),
-            nn.Linear(hidden, hidden),
-        )
-        self.left = nn.Linear(hidden, hidden, bias=False)
-        self.right = nn.Linear(hidden, hidden, bias=False)
-        self.pair = nn.Sequential(
-            nn.LayerNorm(hidden),
-            nn.Linear(hidden, 2 * hidden),
-            nn.SiLU(),
-            nn.Linear(2 * hidden, hidden),
-        )
-
-    def forward(self, pair, token, contact, pair_mask, token_mask):
-        w = contact[:, None] * pair_mask
-        message = (pair * w[..., None]).sum(-2) / w.sum(-1).clamp_min(1)[..., None]
-        token = (
-            token + self.token(torch.cat((token, message), -1)) * token_mask[..., None]
-        )
-        updates = []
-        # Chunk rows to avoid materializing repeated high-width concatenations.
-        for start in range(0, pair.shape[2], self.chunk_size):
-            value = pair[:, :, start : start + self.chunk_size]
-            value = (
-                value
-                + self.left(token[:, :, start : start + self.chunk_size])[:, :, :, None]
-            )
-            value = value + self.right(token)[:, :, None, :]
-            updates.append(self.pair(value))
-        pair = pair + torch.cat(updates, 2) * pair_mask[..., None]
-        return pair, token
-
-
 class CandidateRelationBranch(nn.Module):
     """An independently parameterized relation encoder for one head input."""
 
@@ -149,8 +107,6 @@ class CandidateRelationBranch(nn.Module):
         channel_z,
         channel_s,
         hidden,
-        depth,
-        chunk_size,
         single_channels=APO_SINGLE_CHANNELS,
         pair_channels=64,
     ):
@@ -167,9 +123,6 @@ class CandidateRelationBranch(nn.Module):
         self.pair_transition = nn.Sequential(nn.Linear(hidden, hidden), nn.SiLU())
         self.token_transition = nn.Sequential(
             nn.LayerNorm(2 * hidden), nn.Linear(2 * hidden, hidden), nn.SiLU()
-        )
-        self.updates = nn.ModuleList(
-            RelationUpdate(hidden, max(1, chunk_size // 32)) for _ in range(depth - 1)
         )
         self.score = nn.Linear(hidden, 1)
         self.out = nn.Linear(hidden, output_channels)
@@ -196,19 +149,6 @@ class CandidateRelationBranch(nn.Module):
         token = (
             self.token_transition(torch.cat((token, summary), -1)) * token_mask[..., None]
         )
-        for block in self.updates:
-            if self.training and torch.is_grad_enabled():
-                pair, token = checkpoint(
-                    block,
-                    pair,
-                    token,
-                    contact,
-                    pair_mask,
-                    token_mask,
-                    use_reentrant=False,
-                )
-            else:
-                pair, token = block(pair, token, contact, pair_mask, token_mask)
         if pair_output:
             return self._pool_pair(pair, token, pair_mask)
         return self._pool_single(pair, token, pair_mask, token_mask)
@@ -223,7 +163,7 @@ class CandidateRelationBranch(nn.Module):
     def _pool_single(self, pair, token, pair_mask, token_mask):
         """Read the final pair update into tokens and pool over apo combinations."""
         # Read the final pair update back into single features as well. This
-        # keeps every deep relation block supervised in the single-only branch.
+        # combines pair evidence with the single representation.
         summary = pair.sum(-2) / pair_mask.sum(-1).clamp_min(1)[..., None]
         token = (
             token
@@ -250,8 +190,6 @@ class ApoCandidateRelation(nn.Module):
             channel_z,
             channel_s,
             config.relation_hidden,
-            config.relation_depth,
-            config.chunk_size,
             single_channels,
             pair_channels,
         )

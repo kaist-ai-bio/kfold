@@ -71,10 +71,7 @@ def score_apo_combinations(
         raise ValueError("Apo combination scoring currently requires batch_size=1")
     if max_combinations < 1:
         raise ValueError("max_combinations must be positive")
-    mixers = getattr(model, "apo_repr_mix", None)
-    selector = getattr(mixers, "apo_selector", None)
-    if selector is None:
-        raise ValueError("This model does not contain a trained apo selector")
+    selector = model.apo_repr_mix.apo_selector
 
     devices = (
         [f.device.index if f.device.index is not None else torch.cuda.current_device()]

@@ -15,20 +15,16 @@
 """Score one protein and one ligand per prepared K-Fold query."""
 
 import argparse
-import hashlib
 import json
 import logging
 import random
-import tempfile
 from pathlib import Path
 
 import torch
-from huggingface_hub import hf_hub_download
 
 from kfold.cli import prepare_apo
 from kfold.cli.multigpu import distribute, launch
 from kfold.cli.predict_complex import _load_prepared_query
-from kfold.inference.affinity import load_affinity_head, predict_affinity
 from kfold.inference.query import LigandSequence, ProteinSequence, Query
 from kfold.inference.runner import KFoldRunner
 from kfold.model import KFold
@@ -37,21 +33,14 @@ logger = logging.getLogger("affinity")
 
 
 def _query_identity(query: Query) -> tuple:
-    proteins = [entry for entry in query.sequences if isinstance(entry, ProteinSequence)]
-    ligands = [entry for entry in query.sequences if isinstance(entry, LigandSequence)]
-    if (
-        len(query.sequences) != 2
-        or len(proteins) != 1
-        or len(ligands) != 1
-        or any(len(entry.id) != 1 for entry in query.sequences)
-        or len(ligands[0]) != 1
-        or query.bonds
-    ):
+    if not query.supports_affinity:
         raise ValueError(
             f"{query.name}: expected one protein chain and one noncovalent ligand."
         )
-    protein = proteins[0]
-    ligand = ligands[0]
+    protein = next(
+        entry for entry in query.sequences if isinstance(entry, ProteinSequence)
+    )
+    ligand = next(entry for entry in query.sequences if isinstance(entry, LigandSequence))
     return (
         protein.id,
         protein.sequence,
@@ -72,6 +61,7 @@ def _pending_jobs(
             job_dir = args.out_dir / query.name / f"{query.name}_seed-{seed}"
             apo_dir = job_dir.parent if args.share_apo_seeds is not None else job_dir
             output = job_dir / "affinity.json"
+            done = job_dir / "done.txt"
             if not args.overwrite and prepare_apo.is_apo_prepared(query, apo_dir):
                 prepared = _load_prepared_query(query, apo_dir)
                 if _query_identity(prepared) != identity:
@@ -81,7 +71,11 @@ def _pending_jobs(
                     )
                 # A regenerated shared apo can invalidate scores from other seeds.
                 prepared_at = (apo_dir / "query.json").stat().st_mtime_ns
-                if output.is_file() and output.stat().st_mtime_ns >= prepared_at:
+                if (
+                    done.is_file()
+                    and done.stat().st_mtime_ns >= prepared_at
+                    and output.is_file()
+                ):
                     continue
             jobs.append((query, seed, output))
     return jobs
@@ -99,22 +93,8 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
     if not jobs:
         return
 
-    model_path = Path(args.model_path)
-    args.affinity_checkpoint = (
-        model_path / "weights/affinity.pth"
-        if model_path.is_dir()
-        else Path(
-            hf_hub_download(
-                args.model_path,
-                filename="weights/affinity.pth",
-                cache_dir=args.cache_dir,
-            )
-        )
-    )
-    with args.affinity_checkpoint.open("rb") as stream:
-        args.affinity_checkpoint_sha256 = hashlib.file_digest(
-            stream, "sha256"
-        ).hexdigest()
+    for _, _, output in jobs:
+        (output.parent / "done.txt").unlink(missing_ok=True)
     prepare_apo.run(args, queries)
     costs = [query.priority[0] ** 2 for query, _, _ in jobs]
     groups = distribute(costs, min(len(jobs), len(args.gpu_ids)), args.distribution)
@@ -130,7 +110,6 @@ def _worker(
     gpu_id: int, args: argparse.Namespace, jobs: list[tuple[Query, int, Path]]
 ) -> None:
     device = torch.device("cuda", gpu_id)
-    head = load_affinity_head(args.affinity_checkpoint, device)
     model = KFold.from_pretrained(
         args.model_path,
         device=device,
@@ -154,33 +133,35 @@ def _worker(
                 for candidates in apos
             ]
         item = runner.build_input(query, seed, num_samples=1, apos=apos, priors=priors)
-        scores = predict_affinity(
-            model, head, item.f_input, seed=seed, num_recycles=args.num_recycles
-        )
+        with (
+            torch.inference_mode(),
+            torch.random.fork_rng(devices=[device]),
+            torch.autocast(device.type, dtype=torch.bfloat16),
+        ):
+            torch.manual_seed(seed)
+            out = model.inference(
+                item.f_input.to(device),
+                num_recycles=args.num_recycles,
+                mode="affinity_only",
+            )
+        scores = {name: value.item() for name, value in out["affinity"].items()}
         result = {
             "query": query.name,
             "seed": seed,
             "num_recycles": args.num_recycles,
             "model_path": str(args.model_path),
-            "affinity_checkpoint_sha256": args.affinity_checkpoint_sha256,
             **scores,
         }
         output.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=output.parent,
-            prefix=".affinity-",
-            delete=False,
-        ) as stream:
-            partial = Path(stream.name)
-            try:
-                json.dump(result, stream, indent=2, allow_nan=False)
-                stream.write("\n")
-                stream.close()
-                partial.replace(output)
-            finally:
-                partial.unlink(missing_ok=True)
+        output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+        (job_dir / "done.txt").touch()
         logger.info(
-            "Saved affinity prediction for %s (seed=%d) to %s.", query.name, seed, output
+            "Saved affinity prediction for %s (seed=%d) to %s: "
+            "p_activity=%.3f, binary_logit=%.3f, binding_probability=%.3f.",
+            query.name,
+            seed,
+            output,
+            scores["p_activity"],
+            scores["binary_logit"],
+            scores["binding_probability"],
         )

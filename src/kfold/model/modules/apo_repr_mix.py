@@ -1,21 +1,24 @@
 """Learned residual mixers and configuration for apo-joint models."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from kfold.model.modules.apo_relation import ApoCandidateRelation, ApoUtilityHead
+
 
 @dataclass(kw_only=True)
 class ApoReprMixConfig:
-    enabled: bool = False
+    # Fixed architecture metadata retained in checkpoint configurations.
+    enabled: bool = True
     hidden: int = 512
     chunk_size: int = 1024
     max_combinations: int = 3
     train_max_apo: int = 3
-    weighted_structure: bool = False
-    relation_depth: int = 0
+    weighted_structure: bool = True
+    relation_depth: int = 1
     relation_hidden: int = 64
     utility_rollout_fraction: float = 0.25
     utility_loss_weight: float = 0.01
@@ -26,14 +29,14 @@ class ApoReprMixConfig:
             < 1
         ):
             raise ValueError("Apo mixer sizes and combination limits must be positive")
-        if self.relation_depth < 0 or self.relation_hidden < 1:
-            raise ValueError("Invalid apo relation depth/hidden size")
+        if self.relation_hidden < 1:
+            raise ValueError("Apo relation hidden size must be positive")
         if not 0 <= self.utility_rollout_fraction <= 1 or self.utility_loss_weight < 0:
             raise ValueError("Invalid utility rollout fraction/loss weight")
 
 
-class ResidualSetMixer(nn.Module):
-    """Pool apo branch residuals in chunks and add a learned update to the base."""
+class WeightedResidualSetMixer(nn.Module):
+    """Weight apo branch residuals in chunks and add their learned update."""
 
     def __init__(self, channels, hidden, chunk_size):
         super().__init__()
@@ -46,6 +49,9 @@ class ResidualSetMixer(nn.Module):
         self.out = nn.Linear(hidden, channels)
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
+        self.score = nn.Linear(hidden, 1)
+        nn.init.zeros_(self.score.weight)
+        nn.init.zeros_(self.score.bias)
 
     def do_compile(self, **kwargs):
         # The full pair axis has hundreds of checkpointed chunks. Compile only
@@ -55,9 +61,13 @@ class ResidualSetMixer(nn.Module):
 
     def _chunk(self, base, peers, valid):
         h = self.phi(torch.cat((peers, peers - base[:, None]), dim=-1))
-        weights = valid[:, :, None, None].to(h.dtype)
-        pooled = (h * weights).sum(1) / weights.sum(1).clamp_min(1)
-        delta = self.out(self.rho(torch.cat((base, pooled), dim=-1)))
+        mask = valid[:, :, None].expand(*h.shape[:-1])
+        logits = self.score(h).squeeze(-1).float().masked_fill(~mask, -torch.inf)
+        # A null reference lets the model suppress all unhelpful branches.
+        logits = torch.cat((logits, torch.zeros_like(logits[:, :1])), 1)
+        weights = logits.softmax(1)[:, :-1].to(h.dtype)
+        pooled = (h * weights[..., None]).sum(1)
+        delta = self.out(self.rho(torch.cat((base, pooled), -1)))
         return delta * valid.any(1)[:, None, None]
 
     def forward(self, base, peers, valid):
@@ -80,79 +90,13 @@ class ResidualSetMixer(nn.Module):
         return base + torch.cat(deltas, dim=1).reshape(shape).to(base.dtype)
 
 
-class WeightedResidualSetMixer(ResidualSetMixer):
-    """Learn a separate K-axis weight for each full-complex post-trunk pair."""
-
-    def __init__(self, channels, hidden, chunk_size):
-        super().__init__(channels, hidden, chunk_size)
-        self.score = nn.Linear(hidden, 1)
-        nn.init.zeros_(self.score.weight)
-        nn.init.zeros_(self.score.bias)
-
-    def _chunk(self, base, peers, valid):
-        h = self.phi(torch.cat((peers, peers - base[:, None]), dim=-1))
-        mask = valid[:, :, None].expand(*h.shape[:-1])
-        logits = self.score(h).squeeze(-1).float().masked_fill(~mask, -torch.inf)
-        # A null reference lets the model suppress all unhelpful branches.
-        logits = torch.cat((logits, torch.zeros_like(logits[:, :1])), 1)
-        weights = logits.softmax(1)[:, :-1].to(h.dtype)
-        pooled = (h * weights[..., None]).sum(1)
-        delta = self.out(self.rho(torch.cat((base, pooled), -1)))
-        return delta * valid.any(1)[:, None, None]
-
-
 class ApoRepresentationMixers(nn.Module):
     """Own the structure mixer and independently trained confidence adapters."""
 
     def __init__(self, channel_z, channel_s, config):
         super().__init__()
-        initial_rng = torch.random.get_rng_state()
-        mixer_cls = (
-            WeightedResidualSetMixer if config.weighted_structure else ResidualSetMixer
+        self.structure_z = WeightedResidualSetMixer(
+            channel_z, config.hidden, config.chunk_size
         )
-        self.structure_z = mixer_cls(channel_z, config.hidden, config.chunk_size)
-        self.confidence_relation = None
-        self.apo_selector = None
-        if config.relation_depth:
-            from kfold.model.modules.apo_relation import (
-                ApoCandidateRelation,
-                ApoUtilityHead,
-            )
-
-            self.confidence_z = self.confidence_s = None
-            self.confidence_relation = ApoCandidateRelation(channel_z, channel_s, config)
-            self.apo_selector = ApoUtilityHead(channel_s, config.relation_hidden)
-        else:
-            self.confidence_z = ResidualSetMixer(
-                channel_z, config.hidden, config.chunk_size
-            )
-            self.confidence_s = ResidualSetMixer(
-                channel_s, config.hidden, config.chunk_size
-            )
-        if config.relation_depth > 1:
-            self._initialize_shared_weights(channel_z, channel_s, config, initial_rng)
-
-    def _initialize_shared_weights(self, channel_z, channel_s, config, initial_rng):
-        """Match depth-one initialization for weights shared across depth variants.
-
-        Extra relation blocks keep their own initialization. Recreating the
-        shallow model does not advance the caller's RNG state.
-        """
-        with torch.random.fork_rng(devices=[]):
-            torch.random.set_rng_state(initial_rng)
-            shallow = ApoRepresentationMixers(
-                channel_z, channel_s, replace(config, relation_depth=1)
-            )
-        state = self.state_dict()
-        state.update(shallow.state_dict())
-        self.load_state_dict(state, strict=True)
-
-    def forward(self, z, s, branch_z, branch_s, valid):
-        # Never share trainable parameters or pass confidence gradients to structure_z.
-        if self.confidence_relation is not None:
-            return self.structure_z(z, branch_z, valid), z, s
-        return (
-            self.structure_z(z, branch_z, valid),
-            self.confidence_z(z, branch_z, valid),
-            self.confidence_s(s, branch_s, valid),
-        )
+        self.confidence_relation = ApoCandidateRelation(channel_z, channel_s, config)
+        self.apo_selector = ApoUtilityHead(channel_s, config.relation_hidden)

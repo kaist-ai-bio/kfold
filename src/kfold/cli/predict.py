@@ -30,7 +30,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--stage",
         choices=("all", "apo", "complex", "affinity"),
         default="all",
-        help="Select structure workflow, apo preparation, complex, or affinity.",
+        help="Select structure workflow, apo preparation, complex, or affinity only.",
+    )
+    parser.add_argument(
+        "--affinity",
+        action="store_true",
+        help="Also predict protein–ligand binding affinity.",
     )
     parser.add_argument(
         "-i",
@@ -96,7 +101,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--num-recycles",
         type=int,
-        help="Recycling iterations (default: 10 for structure, 3 for affinity).",
+        help="Recycling iterations (default: 10 for folding, 3 for affinity-only).",
     )
     parser.add_argument(
         "--enable-apo-adapter",
@@ -256,11 +261,8 @@ def _load_queries(args: argparse.Namespace) -> list[Query]:
     for name in ("num_samples", "num_recycles", "num_steps"):
         if getattr(args, name) < 1:
             raise ValueError(f"--{name.replace('_', '-')} must be positive.")
-    if args.stage == "affinity":
-        if args.enable_apo_adapter or args.disable_struct_encoder:
-            raise ValueError(
-                "Affinity requires the apo encoder and a single, unmixed trunk."
-            )
+    if args.stage == "affinity" and args.disable_struct_encoder:
+        raise ValueError("Affinity prediction requires the apo structure encoder.")
 
     # Discover query files from a single file or directory.
     if args.input.is_dir():

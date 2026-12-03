@@ -208,8 +208,6 @@ class KFoldTrainingModule(pl.LightningModule):
         model_config: KFoldConfig = self.global_config.model
         self.model = KFoldForTrain(model_config)
 
-        self.train_apo_repr_mix = self.model.apo_repr_mix is not None
-
         # Compile
         if self.compile_config.enabled:
             self.model.do_compile(
@@ -283,52 +281,19 @@ class KFoldTrainingModule(pl.LightningModule):
 
     def freeze_submodules(self):
         """Freeze submodules based on the training configuration."""
-        if self.train_apo_repr_mix:
-            if (
-                self.train_trunk
-                or self.train_diffusion_head
-                or self.train_confidence_head
-            ):
-                raise ValueError(
-                    "Apo mixing trains only the three mixers; "
-                    "disable existing train flags."
-                )
-            self.model.requires_grad_(False)
-            self.model.apo_repr_mix.requires_grad_(True)
-            # Keep frozen heads in training mode: inference paths use in-place ops
-            # that are not safe when gradients must reach their inputs.
-            self.frozen_modules = (
-                self.model.get_pretrained_module_names()
-                + self.model.get_trunk_module_names()
+        if self.train_trunk or self.train_diffusion_head or self.train_confidence_head:
+            raise ValueError(
+                "Apo adaptation trains only the structure mixer, relation heads, "
+                "and selector; "
+                "disable existing train flags."
             )
-            return
-        # FIXME: (SeonghwanSeo) I did not test this function yet.
-        # This is required when only selected model components are trained.
-
-        self.frozen_modules = []
-        self.frozen_modules += self.model.get_pretrained_module_names()
-
-        if self.train_trunk is False:
-            self.frozen_modules += self.model.get_trunk_module_names()
-            self.frozen_modules += self.model.get_distogram_head_module_names()
-
-            # freeze trunk Parcae params directly, as they are not treated as modules
-            for param_name in self.model.get_trunk_parameter_names():
-                param = getattr(self.model, param_name)
-                param.requires_grad_(False)
-
-        if self.train_diffusion_head is False:
-            self.frozen_modules += self.model.get_diffusion_head_module_names()
-
-        if self.train_confidence_head is False:
-            self.frozen_modules += self.model.get_confidence_head_module_names()
-
-        for module_name in self.frozen_modules:
-            module = getattr(self.model, module_name)
-            if module is None:
-                continue
-            for param in module.parameters():
-                param.requires_grad_(False)
+        self.model.requires_grad_(False)
+        self.model.apo_repr_mix.requires_grad_(True)
+        # Keep frozen heads in training mode: inference paths use in-place ops
+        # that are not safe when gradients must reach their inputs.
+        self.frozen_modules = (
+            self.model.get_pretrained_module_names() + self.model.get_trunk_module_names()
+        )
 
     def train(self, mode: bool = True):
         """Override train() to set sub-modules to eval mode if frozen."""
@@ -499,60 +464,51 @@ class KFoldTrainingModule(pl.LightningModule):
             distogram_loss = 0.0
             patch_geometry_loss, patch_geometry_metrics = 0.0, {}
 
-        if self.train_diffusion_head or self.train_apo_repr_mix:
-            diffusion_out = model_output["diffusion"]
-            diffusion_loss, diffusion_metrics = self.compute_diffusion_loss(
-                x_pred=diffusion_out["x_0_hat"],
-                x_true=diffusion_out["x_gt"],
-                f_input=f_input,
-                per_sample_weights=model_output["diffusion"]["loss_weights"],
-                supervision_weights=diffusion_out.get("soar_supervision_weights"),
+        diffusion_out = model_output["diffusion"]
+        diffusion_loss, diffusion_metrics = self.compute_diffusion_loss(
+            x_pred=diffusion_out["x_0_hat"],
+            x_true=diffusion_out["x_gt"],
+            f_input=f_input,
+            per_sample_weights=model_output["diffusion"]["loss_weights"],
+            supervision_weights=diffusion_out.get("soar_supervision_weights"),
+        )
+        if "x_0_perturb_applied_mask" in diffusion_out:
+            self._add_x_0_perturb_metrics(
+                diffusion_metrics=diffusion_metrics,
+                diffusion_out=diffusion_out,
             )
-            if "x_0_perturb_applied_mask" in diffusion_out:
-                self._add_x_0_perturb_metrics(
-                    diffusion_metrics=diffusion_metrics,
-                    diffusion_out=diffusion_out,
-                )
 
-        else:
-            diffusion_loss, diffusion_metrics = 0.0, {}
-
-        if self.train_confidence_head or self.train_apo_repr_mix:
-            x_pred = model_output["sample"]["coordinates"]
-            confidence_loss_mask = torch.tensor(
-                [info["train_confidence_head"] for info in struct_info],
-                device=x_pred.device,
-                dtype=torch.bool,
+        x_pred = model_output["sample"]["coordinates"]
+        confidence_loss_mask = torch.tensor(
+            [info["train_confidence_head"] for info in struct_info],
+            device=x_pred.device,
+            dtype=torch.bool,
+        )
+        x_gt, mask_gt = loss_fn.confidence.get_aligned_gt_structure(
+            x_pred=x_pred,
+            f_input=f_input,
+            struct_info=struct_info,
+        )  # [B, Nsample, Latom, 3]
+        confidence_loss, confidence_metrics = self.compute_confidence_loss(
+            confidence_out=model_output["confidence"],
+            x_pred=x_pred,
+            x_gt=x_gt,
+            mask=mask_gt,
+            f_input=f_input,
+            loss_mask=confidence_loss_mask,
+        )
+        # Log the rmsd between mini-rollout sample and GT.
+        rmsd = compute_rmsd(x_pred, x_gt, mask_gt, align=True)  # [B, Nsample]
+        sample_metrics = {"mini_rollout_rmsd": rmsd.mean()}
+        if "apo_utility" in model_output:
+            utility_loss, utility_metrics = compute_apo_utility_loss(
+                model_output["apo_utility"],
+                f_input,
+                x_pred,
+                x_gt,
+                mask_gt,
+                confidence_loss_mask,
             )
-            x_gt, mask_gt = loss_fn.confidence.get_aligned_gt_structure(
-                x_pred=x_pred,
-                f_input=f_input,
-                struct_info=struct_info,
-            )  # [B, Nsample, Latom, 3]
-            confidence_loss, confidence_metrics = self.compute_confidence_loss(
-                confidence_out=model_output["confidence"],
-                x_pred=x_pred,
-                x_gt=x_gt,
-                mask=mask_gt,
-                f_input=f_input,
-                loss_mask=confidence_loss_mask,
-            )
-            # Log the rmsd between mini-rollout sample and GT.
-            rmsd = compute_rmsd(x_pred, x_gt, mask_gt, align=True)  # [B, Nsample]
-            sample_metrics = {"mini_rollout_rmsd": rmsd.mean()}
-            if "apo_utility" in model_output:
-                utility_loss, utility_metrics = compute_apo_utility_loss(
-                    model_output["apo_utility"],
-                    f_input,
-                    x_pred,
-                    x_gt,
-                    mask_gt,
-                    confidence_loss_mask,
-                )
-
-        else:
-            confidence_loss, confidence_metrics = 0.0, {}
-            sample_metrics = {}
 
         # Aggregate losses
         # See Section 5.3 Equation 15
@@ -683,19 +639,18 @@ class KFoldTrainingModule(pl.LightningModule):
 
             # Select the best sample based on global PDE score.
             top1_index = None  # Use oracle sample.
-            if self.train_confidence_head or self.train_apo_repr_mix:
-                pde = confidence_metrics.compute_pde(
-                    confidence_out["pde_logits"],
-                    confidence_out["pde_bin_centers"],
-                    mask=token_mask,
-                )  # [Nsample, Ntoken, Ntoken]
-                prob_contact = distogram_out["prob_contact"]
-                gpde: torch.Tensor = validation_metrics.compute_global_pde(
-                    pde[:, :n_tokens, :n_tokens],
-                    prob_contact[:n_tokens, :n_tokens],
-                )  # [Nsample,]
-                assert gpde.shape == (num_samples,)
-                top1_index = int(gpde.argmin().item())
+            pde = confidence_metrics.compute_pde(
+                confidence_out["pde_logits"],
+                confidence_out["pde_bin_centers"],
+                mask=token_mask,
+            )  # [Nsample, Ntoken, Ntoken]
+            prob_contact = distogram_out["prob_contact"]
+            gpde: torch.Tensor = validation_metrics.compute_global_pde(
+                pde[:, :n_tokens, :n_tokens],
+                prob_contact[:n_tokens, :n_tokens],
+            )  # [Nsample,]
+            assert gpde.shape == (num_samples,)
+            top1_index = int(gpde.argmin().item())
 
             # Aggregate metrics
             aggr_metrics = validation_metrics.aggregate_validation_metrics(
@@ -963,33 +918,31 @@ class KFoldTrainingModule(pl.LightningModule):
                 prog_bar=False,
             )
 
-        if self.train_diffusion_head or self.train_apo_repr_mix:
-            self.log(
-                "monitor/grad_norm_score_model",
-                gradient_norm(model.score_model),
-                sync_dist=False,
-                prog_bar=False,
-            )
-            self.log(
-                "monitor/param_norm_score_model",
-                parameter_norm(model.score_model),
-                sync_dist=False,
-                prog_bar=False,
-            )
+        self.log(
+            "monitor/grad_norm_score_model",
+            gradient_norm(model.score_model),
+            sync_dist=False,
+            prog_bar=False,
+        )
+        self.log(
+            "monitor/param_norm_score_model",
+            parameter_norm(model.score_model),
+            sync_dist=False,
+            prog_bar=False,
+        )
 
-        if self.train_confidence_head or self.train_apo_repr_mix:
-            self.log(
-                "monitor/grad_norm_confidence_head",
-                gradient_norm(model.confidence_head),
-                sync_dist=False,
-                prog_bar=False,
-            )
-            self.log(
-                "monitor/param_norm_confidence_head",
-                parameter_norm(model.confidence_head),
-                sync_dist=False,
-                prog_bar=False,
-            )
+        self.log(
+            "monitor/grad_norm_confidence_head",
+            gradient_norm(model.confidence_head),
+            sync_dist=False,
+            prog_bar=False,
+        )
+        self.log(
+            "monitor/param_norm_confidence_head",
+            parameter_norm(model.confidence_head),
+            sync_dist=False,
+            prog_bar=False,
+        )
 
         pass
 

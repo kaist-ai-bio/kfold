@@ -13,13 +13,25 @@ sequences:
       smiles: CC(=O)NC1=CC=C(O)C=C1
 ```
 
-Save the query as `query.yaml` and run the affinity prediction.
+Save the query as `query.yaml`.
+To predict complex structures and affinity together, add `--affinity` to the folding workflow:
+
+```bash
+kfold --input query.yaml --out-dir predictions --seeds 1 --affinity
+```
+
+For affinity-only prediction, use `--stage affinity`:
 
 ```bash
 kfold --stage affinity --input query.yaml --out-dir predictions --seeds 1
 ```
 
-For this example, K-Fold writes the predictions to `predictions/my_complex/my_complex_seed-1/affinity.json`.
+This stage prepares any required apo structures and predicts affinity without generating complex structures or confidence scores.
+Folding uses 10 recycling iterations by default; the affinity-only stage uses 3.
+Set `--num-recycles` explicitly to use the same number in both modes.
+
+Both modes log affinity scores and write them to `predictions/my_complex/my_complex_seed-1/affinity.json`.
+During folding, queries without a single protein chain and one non-covalent ligand produce a warning and continue with structure prediction only.
 Use `--overwrite` to replace saved predictions.
 
 | Output | Interpretation |
@@ -29,6 +41,26 @@ Use `--overwrite` to replace saved predictions.
 | `binding_probability` | Binding score between 0 and 1 for ranking or thresholding. |
 
 ## Benchmark results
+
+The benchmarks below use the following inference settings.
+
+| Setting | Value |
+|---|---|
+| `--num-apos` | `1` |
+| `--num-recycles` | `3` |
+| Structure encoder | `true` |
+| RNA encoder | no effect |
+| Apo adapter | no effect |
+
+```bash
+# Structures and affinity
+kfold --input query.yaml --out-dir predictions --seeds 1 --affinity \
+  --num-apos 1 --num-recycles 3 --disable-rna-encoder
+
+# Affinity only
+kfold --stage affinity --input query.yaml --out-dir predictions --seeds 1 \
+  --num-apos 1 --num-recycles 3 --disable-rna-encoder
+```
 
 ### FEP+4
 

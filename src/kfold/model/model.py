@@ -38,6 +38,7 @@ from kfold.model.modules import (
     score_model,
     tri_stack,
 )
+from kfold.model.modules.affinity_pairformer import JointAffinityHead
 from kfold.model.modules.apo_execution import run_apo_joint
 from kfold.model.modules.apo_features import EncoderOutput, fill_missing_apo_features
 from kfold.model.modules.apo_repr_mix import (
@@ -71,6 +72,15 @@ class TrunkConfig:
 
 
 @dataclasses.dataclass(kw_only=True)
+class AffinityHeadConfig:
+    channel_s: int = 384
+    channel_z: int = 256
+    blocks: int = 6
+    heads: int = 16
+    dropout: float = 0.1
+
+
+@dataclasses.dataclass(kw_only=True)
 class KFoldConfig:
     # Model dimensions
     channel_s: int = 384
@@ -89,9 +99,12 @@ class KFoldConfig:
     diffusion_head: ecsi.KFoldECSI.Config
     distogram_head: distogram_head.DistogramHead.Config
     confidence_head: confidence_head.ConfidenceHead.Config
-    patch_pair_geometry: patch_geometry.PatchPairGeometryHead.Config | None
+    patch_pair_geometry: patch_geometry.PatchPairGeometryHead.Config
 
     apo_repr_mix: ApoReprMixConfig = dataclasses.field(default_factory=ApoReprMixConfig)
+    affinity_head: AffinityHeadConfig = dataclasses.field(
+        default_factory=AffinityHeadConfig
+    )
 
     # For training
     diffusion_conditioning_drop_rate: float = 0.0
@@ -160,12 +173,8 @@ class KFold(torch.nn.Module):
         self.apo_repr_mix_config = resolve_config(
             ApoReprMixConfig, getattr(config, "apo_repr_mix", None)
         )
-        self.apo_repr_mix = (
-            ApoRepresentationMixers(
-                self.channel_z, self.channel_s, self.apo_repr_mix_config
-            )
-            if self.apo_repr_mix_config.enabled
-            else None
+        self.apo_repr_mix = ApoRepresentationMixers(
+            self.channel_z, self.channel_s, self.apo_repr_mix_config
         )
 
         self.trunk_config = resolve_config(TrunkConfig, config.trunk)
@@ -263,12 +272,9 @@ class KFold(torch.nn.Module):
         self.distogram_head = distogram_head.DistogramHead(config.distogram_head)
 
         # Patch pair geometry head
-        if config.patch_pair_geometry is not None:
-            self.patch_pair_geometry_head = patch_geometry.PatchPairGeometryHead(
-                config.patch_pair_geometry, self.channel_z
-            )
-        else:
-            self.patch_pair_geometry_head = None
+        self.patch_pair_geometry_head = patch_geometry.PatchPairGeometryHead(
+            config.patch_pair_geometry, self.channel_z
+        )
 
         # Diffusion head
         self.score_model = score_model.DiffusionModule(
@@ -282,6 +288,10 @@ class KFold(torch.nn.Module):
         self.confidence_head = confidence_head.ConfidenceHead(
             config.confidence_head, kernel_backend=self.kernel_backend
         )
+        affinity_config = resolve_config(
+            AffinityHeadConfig, getattr(config, "affinity_head", None)
+        )
+        self.affinity_head = JointAffinityHead(**dataclasses.asdict(affinity_config))
 
     @property
     def device(self) -> torch.device:
@@ -297,10 +307,6 @@ class KFold(torch.nn.Module):
 
     def _init_parcae_pair_state(self, ref: torch.Tensor) -> torch.Tensor:
         """Initialize z_0 as in ESMFold2's domain-adapted Parcae recurrence."""
-        # Parcae config: "zero" preserves KFold's previous pair-state init.
-        if self.parcae_config.state_init == "zero":
-            return torch.zeros_like(ref)
-
         # ESMFold2 cofolding adaptation: randomized truncated-normal pair state.
         std = math.sqrt(2.0 / (5.0 * ref.shape[-1]))
         state = torch.empty_like(ref, dtype=torch.float32)
@@ -320,6 +326,8 @@ class KFold(torch.nn.Module):
         return_embeddings: bool = False,
         return_distogram: bool = False,
         return_traj: bool = False,
+        *,
+        mode: str = "structure",
         max_apo_combinations: int | None = None,
         apo_selection_top_k: int | None = None,
         apo_selection_pool_size: int = 32,
@@ -348,6 +356,7 @@ class KFold(torch.nn.Module):
             - distogram: predicted distogram logits.
             - diffusion: sampled structures from diffusion head.
             - confidence: predicted confidence metrics from confidence head.
+            - affinity: shared affinity scores, when requested.
         """
         # If input is not batched, add batch dimension for processing
         # and remove it from output at the end.
@@ -363,20 +372,32 @@ class KFold(torch.nn.Module):
                 "Batched input with batch_size > 1 is not supported for inference yet."
             )
 
-        # Sample structures
-        model_out = self.predict(
-            f_input,
-            num_recycles,
-            num_steps,
-            num_samples,
-            return_embeddings=return_embeddings,
-            return_distogram=return_distogram,
-            return_traj=return_traj,
-            max_apo_combinations=max_apo_combinations,
-            apo_selection_top_k=apo_selection_top_k,
-            apo_selection_pool_size=apo_selection_pool_size,
-            apo_adapter=apo_adapter,
-        )
+        # Run the requested prediction heads.
+        if mode in ("structure", "structure+affinity"):
+            predict_affinity = mode == "structure+affinity"
+            model_out = self.predict(
+                f_input,
+                num_recycles,
+                num_steps,
+                num_samples,
+                return_embeddings=return_embeddings,
+                return_distogram=return_distogram,
+                return_traj=return_traj,
+                predict_affinity=predict_affinity,
+                max_apo_combinations=max_apo_combinations,
+                apo_selection_top_k=apo_selection_top_k,
+                apo_selection_pool_size=apo_selection_pool_size,
+                apo_adapter=apo_adapter,
+            )
+        elif mode == "affinity_only":
+            model_out = self.predict_affinity(
+                f_input,
+                num_recycles,
+                return_embeddings=return_embeddings,
+                return_distogram=return_distogram,
+            )
+        else:
+            raise ValueError(f"Unknown inference mode: {mode}")
 
         # remove batch dimension
         if not return_batched_output:
@@ -394,9 +415,11 @@ class KFold(torch.nn.Module):
         num_recycles: int = 10,
         num_steps: int = 100,
         num_samples: int = 5,
+        *,
         return_embeddings: bool = False,
         return_distogram: bool = False,
         return_traj: bool = False,
+        predict_affinity: bool = False,
         max_apo_combinations: int | None = None,
         apo_selection_top_k: int | None = None,
         apo_selection_pool_size: int = 32,
@@ -420,6 +443,8 @@ class KFold(torch.nn.Module):
             Whether to return predicted distogram logits.
         return_traj : bool, optional
             Whether to return sampling trajectories.
+        predict_affinity : bool
+            Predict affinity from the trunk before apo-representation mixing.
         apo_adapter : bool
             Run additional apo trunks and mix their representations.
 
@@ -431,6 +456,7 @@ class KFold(torch.nn.Module):
             - distogram: predicted distogram logits.
             - diffusion: sampled structures from diffusion head.
             - confidence: predicted confidence metrics from confidence head.
+            - affinity: shared affinity scores, when requested.
         """
         dict_out: dict[str, dict[str, torch.Tensor]] = {}
 
@@ -463,26 +489,26 @@ class KFold(torch.nn.Module):
         # Trunk with recycling
         s_inputs, s_lm, z = self.run_trunk(f_input, num_recycles, encoded.lm_single)
         z = z.float()
-        z_conf, lm_conf = z, s_lm
-        apo_context = None
-        self.last_apo_mix_assignments = None
-        if self.apo_repr_mix is not None:
-            apo_output = run_apo_joint(
-                self,
-                f_input,
-                encoded,
-                z,
-                num_recycles,
-                max_apo_combinations,
-                preselected=preselected,
-                apo_adapter=apo_adapter,
-            )
-            z = apo_output.structure_pair
-            z_conf = apo_output.confidence_pair
-            lm_conf = apo_output.confidence_single
-            apo_context = apo_output.context
-            self.last_apo_mix_assignments = apo_output.assignments
-        apo_relation = getattr(self.apo_repr_mix, "confidence_relation", None)
+
+        if predict_affinity:
+            # The affinity head uses the single trunk before apo mixing.
+            dict_out.update(self.run_affinity_head(f_input, s_inputs, s_lm, z))
+
+        apo_output = run_apo_joint(
+            self,
+            f_input,
+            encoded,
+            z,
+            num_recycles,
+            max_apo_combinations,
+            preselected=preselected,
+            apo_adapter=apo_adapter,
+        )
+        z = apo_output.structure_pair
+        lm_conf = apo_output.confidence_single
+        z_conf = apo_output.confidence_pair
+        apo_context = apo_output.context
+        self.last_apo_mix_assignments = apo_output.assignments
 
         if return_embeddings:
             dict_out["trunk"] = {
@@ -514,15 +540,49 @@ class KFold(torch.nn.Module):
             lm_conf,
             z_conf,
             coords,
-            apo_relation=apo_relation,
             apo_context=apo_context,
+            apo_relation=self.apo_repr_mix.confidence_relation,
         )
-        if apo_relation is not None:
-            dict_out["apo_utility"] = {
-                "scores": self.apo_repr_mix.apo_selector(f_input, apo_context, s_inputs),
-            }
-
         return dict_out
+
+    @torch.inference_mode()
+    def predict_affinity(
+        self,
+        f_input: FoldingInput,
+        num_recycles: int = 3,
+        *,
+        return_embeddings: bool = False,
+        return_distogram: bool = False,
+    ) -> dict[str, dict[str, torch.Tensor]]:
+        """Predict affinity from a single trunk without sampling structures."""
+        encoded = self.encode_input(f_input)
+        s_inputs, s_lm, z = self.run_trunk(f_input, num_recycles, encoded.lm_single)
+        out = self.run_affinity_head(
+            f_input, s_inputs, s_lm, z, return_distogram=return_distogram
+        )
+        if return_embeddings:
+            out["trunk"] = {"s_inputs": s_inputs, "s_lm": s_lm, "z": z}
+        return out
+
+    @torch.inference_mode()
+    def run_affinity_head(
+        self,
+        f_input: FoldingInput,
+        s_inputs: torch.Tensor,
+        s_lm: torch.Tensor,
+        z: torch.Tensor,
+        *,
+        return_distogram: bool = False,
+    ) -> dict[str, dict[str, torch.Tensor]]:
+        """Compute the distogram and affinity scores from shared trunk outputs."""
+        with torch.autocast(f_input.device.type, enabled=False):
+            distogram = self.distogram_head(z.float())
+        out = {
+            "affinity": self.affinity_head.predict(f_input, s_inputs, s_lm, z, distogram)
+        }
+        if return_distogram:
+            out["distogram"] = distogram
+        return out
 
     @torch.no_grad()
     def score_apo_combinations(
@@ -570,10 +630,10 @@ class KFold(torch.nn.Module):
         """Return the averaged structure encoding and per-candidate features."""
         if self.prot_struct_encoder is None:
             return None, {}
-        features = {} if self.apo_repr_mix is not None else None
+        features = {}
         with self._encoder_on_device(self.prot_struct_encoder.encoder, f_input.device):
             single = self.prot_struct_encoder(f_input, feature_taps=features)
-        return single, features if features is not None else {}
+        return single, features
 
     def encode_input(self, f_input: FoldingInput) -> EncoderOutput:
         """Encode sequences and apo candidates once before any trunk execution."""
@@ -710,6 +770,7 @@ class KFold(torch.nn.Module):
         if pathlib.Path(pretrained_model_name_or_path).is_dir():
             local_path = pathlib.Path(pretrained_model_name_or_path)
             model_path = local_path / "weights/kfold.pth"
+            affinity_path = local_path / "weights/affinity.pth"
             config_path = local_path / "config.yaml"
         else:
             repo_id = str(pretrained_model_name_or_path)
@@ -721,6 +782,7 @@ class KFold(torch.nn.Module):
                 )
             )
             model_path = repo_path / "weights/kfold.pth"
+            affinity_path = repo_path / "weights/affinity.pth"
             config_path = repo_path / "config.yaml"
 
         config = OmegaConf.load(config_path)
@@ -742,8 +804,14 @@ class KFold(torch.nn.Module):
         state_dict = torch.load(
             model_path, map_location="cpu", weights_only=True, mmap=True
         )
+        affinity_state_dict = torch.load(
+            affinity_path, map_location="cpu", weights_only=True, mmap=True
+        )["model"]
+        state_dict.update(
+            {f"affinity_head.{key}": value for key, value in affinity_state_dict.items()}
+        )
         model.load_state_dict(state_dict)
-        del state_dict
+        del state_dict, affinity_state_dict
 
         model.requires_grad_(False).eval()
         model.cpu_offload = cpu_offload

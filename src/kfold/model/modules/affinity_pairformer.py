@@ -14,13 +14,110 @@
 
 """Shared cross-pair affinity encoder and the two Ratio745 readouts."""
 
+import math
 from copy import deepcopy
 
 import torch
 from torch import Tensor, nn
 
+from kfold.constants import ChainType
+from kfold.data.types.model_input import FoldingInput
 from kfold.model.modules.confidence_head import ConfidencePairSingleStack
 from kfold.model.primitives import LayerNorm, LinearNoBias
+
+
+def _feature_precision(tensor: Tensor) -> Tensor:
+    # Match the BF16 storage and FP32 feature construction used during training.
+    return tensor.to(device="cpu", dtype=torch.bfloat16).float()
+
+
+def _query_positions(protein: Tensor, ligand: Tensor, distances: Tensor) -> Tensor:
+    """Select the query_200 view by adding complete 10-token neighborhoods."""
+    window = 10
+    budget = min(200, 256 - len(ligand))
+    if len(protein) < window or budget < window:
+        raise ValueError("A complete protein neighborhood does not fit in query_200.")
+    if not torch.isfinite(distances).all():
+        raise ValueError("Nonfinite distogram distances.")
+
+    selected = set()
+    for center in torch.argsort(distances, stable=True).tolist():
+        start = min(max(0, center - window // 2), len(protein) - window)
+        added = set(range(start, start + window)) - selected
+        if len(selected) + len(added) > budget:
+            break
+        selected.update(added)
+    protein_crop = protein[sorted(selected)]
+    return torch.cat((protein_crop, ligand)).sort().values
+
+
+def construct_head_input(
+    s_inputs: Tensor,
+    s_lm: Tensor,
+    z: Tensor,
+    distogram: dict[str, Tensor],
+    *,
+    protein: Tensor,
+    ligand: Tensor,
+) -> dict[str, Tensor]:
+    """Construct the inputs used by the head from one unbatched dense trunk."""
+    if not len(protein) or not len(ligand):
+        raise ValueError("Affinity prediction requires protein and ligand tokens.")
+
+    logits = distogram["logits"]
+    edges = distogram["bin_boundaries"].float().cpu()
+    bins = logits.shape[-1]
+    if bins < 2:
+        raise ValueError("Affinity prediction needs at least two distance bins.")
+    step = 20.0 / bins
+    expected_edges = torch.linspace(2.0 + step, 22.0 - step, bins - 1)
+    if edges.shape != expected_edges.shape or not torch.allclose(
+        edges, expected_edges, atol=1e-5, rtol=0
+    ):
+        raise ValueError("Distogram bins do not match the affinity head.")
+    centers = torch.linspace(2.0 + step / 2, 22.0 - step / 2, bins)
+    protein, ligand = protein.to(z.device), ligand.to(z.device)
+    cross = _feature_precision(logits[protein[:, None], ligand[None, :]])
+    distances = (cross.softmax(-1) * centers).sum(-1).amin(-1)
+    crop = _query_positions(protein.cpu(), ligand.cpu(), distances)
+    ligand_mask = torch.isin(crop, ligand.cpu())
+    active = ligand_mask[:, None] | ligand_mask[None, :]
+    crop_device = crop.to(z.device)
+
+    rows, cols = active.nonzero(as_tuple=True)
+    pair_values = _feature_precision(
+        z[crop_device[rows.to(z.device)], crop_device[cols.to(z.device)]]
+    )
+    crop_z = pair_values.new_zeros((len(crop), len(crop), z.shape[-1]))
+    crop_z[rows, cols] = pair_values
+
+    rows, cols = active.triu().nonzero(as_tuple=True)
+    probs = _feature_precision(
+        logits[crop_device[rows.to(z.device)], crop_device[cols.to(z.device)]]
+    ).softmax(-1)
+    summaries = torch.stack(
+        (
+            probs[:, centers <= 8.0].sum(-1),
+            (probs * centers).sum(-1),
+            -(probs * probs.clamp_min(1e-8).log()).sum(-1) / math.log(bins),
+        ),
+        dim=-1,
+    )
+    crop_distogram = summaries.new_zeros((len(crop), len(crop), 3))
+    crop_distogram[rows, cols] = summaries
+    crop_distogram[cols, rows] = summaries
+    features = {
+        "s_inputs": _feature_precision(s_inputs[crop_device])[None],
+        "s_lm": _feature_precision(s_lm[crop_device])[None],
+        "z": crop_z[None],
+        "distogram_features": crop_distogram[None],
+        "token_mask": torch.ones(1, len(crop), dtype=torch.bool),
+        "protein_mask": (~ligand_mask)[None],
+        "ligand_mask": ligand_mask[None],
+    }
+    if any(not torch.isfinite(value).all() for value in features.values()):
+        raise ValueError("Nonfinite affinity head input.")
+    return features
 
 
 class AffinityPairformer(nn.Module):
@@ -128,3 +225,59 @@ class JointAffinityHead(nn.Module):
             "value": self.value_head(pooled).squeeze(-1),
             "logits": self.binary_head(pooled).squeeze(-1),
         }
+
+    @torch.inference_mode()
+    def predict(
+        self,
+        f_input: FoldingInput,
+        s_inputs: Tensor,
+        s_lm: Tensor,
+        z: Tensor,
+        distogram: dict[str, Tensor],
+    ) -> dict[str, Tensor]:
+        """Run both affinity readouts on one complex's batched trunk outputs."""
+        device = f_input.device
+        if f_input.batch_size != 1:
+            raise ValueError("Affinity inference expects one complex.")
+
+        valid = f_input.token.pad_mask[0].bool()
+        chain = f_input.token.chain_type[0]
+        asym = f_input.token.asym_id[0]
+        protein_mask = valid & (chain == ChainType.PROTEIN)
+        ligand_mask = valid & (chain == ChainType.LIGAND)
+        if (
+            not torch.equal(protein_mask | ligand_mask, valid)
+            or asym[protein_mask].unique().numel() != 1
+            or asym[ligand_mask].unique().numel() != 1
+        ):
+            raise ValueError(
+                "Affinity inference requires one protein chain and one ligand."
+            )
+        protein = protein_mask.nonzero().flatten()
+        ligand = ligand_mask.nonzero().flatten()
+
+        features = construct_head_input(
+            s_inputs[0],
+            s_lm[0],
+            z[0],
+            {
+                "logits": distogram["logits"][0],
+                "bin_boundaries": distogram["bin_boundaries"],
+            },
+            protein=protein,
+            ligand=ligand,
+        )
+        features = {name: value.to(device) for name, value in features.items()}
+        with torch.autocast(
+            device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"
+        ):
+            prediction = self(**features)
+        logit = prediction["logits"].float()
+        scores = {
+            "p_activity": prediction["value"].float(),
+            "binary_logit": logit,
+            "binding_probability": logit.sigmoid(),
+        }
+        if not all(torch.isfinite(score).all() for score in scores.values()):
+            raise ValueError("Nonfinite affinity prediction.")
+        return scores

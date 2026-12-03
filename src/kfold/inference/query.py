@@ -437,6 +437,23 @@ class Query:
             seen_bonds.add(key)
 
     @property
+    def supports_affinity(self) -> bool:
+        """Whether the query is one protein chain and one noncovalent ligand."""
+        proteins = [
+            entry for entry in self.sequences if isinstance(entry, ProteinSequence)
+        ]
+        ligands = [entry for entry in self.sequences if isinstance(entry, LigandSequence)]
+        return (
+            len(self.sequences) == 2
+            and len(proteins) == 1
+            and len(ligands) == 1
+            and len(proteins[0].id) == 1
+            and len(ligands[0].id) == 1
+            and len(ligands[0]) == 1
+            and not self.bonds
+        )
+
+    @property
     def protein_entries(self) -> list[ProteinSequence | ProteinPair]:
         """Protein entries in query order, matching the prepared apo/prior lists."""
         return [

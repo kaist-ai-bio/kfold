@@ -32,7 +32,7 @@ class ApoOutput:
     structure_pair: torch.Tensor
     confidence_pair: torch.Tensor
     confidence_single: torch.Tensor
-    context: ApoContext | None  # Present only for candidate-conditioned confidence.
+    context: ApoContext
     assignments: list[list[dict[int, int]]] | None = None
     rollout: ApoRollout | None = None  # Present only for relation-adapter training.
 
@@ -79,8 +79,7 @@ def run_adapter(
     training: bool,
 ) -> ApoOutput:
     """Run each apo trunk sequentially and mix its output into the base result."""
-    pair_outputs, single_outputs, taps = [], [], []
-    use_relation = model.apo_repr_mix_config.relation_depth > 0
+    pair_outputs, taps = [], []
     with torch.no_grad():
         for branch, features in zip(branches.inputs, branches.features, strict=True):
             s_lm = encoded.sequence_single
@@ -91,31 +90,23 @@ def run_adapter(
                     / features["apo_single_mask"].sum(1).clamp_min(1)[..., None]
                 )
                 s_lm = s_lm + model.prot_struct_to_s_lm(structure)
-            capture = dict(features) if use_relation else None
+            capture = dict(features)
             with torch.random.fork_rng(devices=devices):
                 _, branch_s, branch_z = model.run_trunk(
                     branch, num_recycles, s_lm, feature_taps=capture
                 )
-            if use_relation:
-                taps.append(fill_missing_apo_features(capture, branch, branch_s))
+            taps.append(fill_missing_apo_features(capture, branch, branch_s))
             pair_outputs.append(branch_z.detach())
-            single_outputs.append(branch_s.detach())
         branch_z = torch.stack(pair_outputs, 1)
-        branch_s = torch.stack(single_outputs, 1)
-    context = None
-    if use_relation:
-        context = _build_apo_context(f, branches.inputs, branches.valid, taps, z)
-    structure, confidence, single = model.apo_repr_mix(
-        z.detach(), encoded.lm_single.detach(), branch_z, branch_s, branches.valid
-    )
-    retain_branches = training and use_relation
+    context = _build_apo_context(f, branches.inputs, branches.valid, taps, z)
+    structure = model.apo_repr_mix.structure_z(z.detach(), branch_z, branches.valid)
     return ApoOutput(
         structure_pair=structure,
-        confidence_pair=confidence,
-        confidence_single=single,
+        confidence_pair=z.detach(),
+        confidence_single=encoded.lm_single.detach(),
         context=context,
         rollout=ApoRollout(branches.inputs, branch_z, branches.valid)
-        if retain_branches
+        if training
         else None,
     )
 
@@ -161,8 +152,6 @@ def run_apo_joint(
         raise ValueError("max_combinations must be positive")
     if training and not apo_adapter:
         raise ValueError("Skipping apo trunks is inference-only")
-    if not apo_adapter and not config.relation_depth:
-        return ApoOutput(z.detach(), z.detach(), encoded.lm_single.detach(), None)
     devices = (
         [f.device.index if f.device.index is not None else torch.cuda.current_device()]
         if f.device.type == "cuda"

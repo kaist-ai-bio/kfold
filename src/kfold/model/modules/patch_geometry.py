@@ -44,7 +44,7 @@ class _PatchPairBatch(TypedDict):
 class PatchPairGeometryHead(nn.Module):
     @dataclass(kw_only=True)
     class Config:
-        enabled: bool = False
+        enabled: bool = True
         channel_z: int = 256
         num_bins: int = 64
         min_dist: float = 2.0
@@ -58,7 +58,6 @@ class PatchPairGeometryHead(nn.Module):
 
     def __init__(self, cfg: Config, channel_z: int | None = None):
         super().__init__()
-        self.enabled: bool = bool(cfg.enabled)
         self.channel_z: int = int(cfg.channel_z if channel_z is None else channel_z)
         self.num_bins: int = int(cfg.num_bins)
         self.min_dist: float = float(cfg.min_dist)
@@ -92,9 +91,6 @@ class PatchPairGeometryHead(nn.Module):
             Linear(4 * self.channel_z, self.channel_z),
         )
         self.out = Linear(self.channel_z, self.num_bins, init="final")
-        if not self.enabled:
-            for param in self.parameters():
-                param.requires_grad_(False)
 
     def _zero_active_param_sum(self, ref: torch.Tensor) -> torch.Tensor:
         zero = ref.new_zeros(())
@@ -108,8 +104,6 @@ class PatchPairGeometryHead(nn.Module):
         f_input: FoldingInput,
         z: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        if not self.enabled:
-            return {}
         if not f_input.is_batched:
             raise ValueError("PatchPairGeometryHead expects batched FoldingInput.")
 

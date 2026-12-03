@@ -128,7 +128,8 @@ The default `--stage all` prepares apos and predicts complexes.
 | --- | --- | --- |
 | `-i`, `--input` | Required | Query JSON/YAML file or directory. |
 | `-o`, `--out-dir` | Required | Output directory containing the prepared inputs for the `complex` and `affinity` stages. |
-| `--stage` | `all` | Prepare apo structures and predict complexes (`all`), prepare apo structures only (`apo`), predict complex structures (`complex`), or predict protein–ligand binding affinity (`affinity`). |
+| `--stage` | `all` | Prepare apo structures and predict complexes (`all`), prepare apo structures only (`apo`), predict complex structures (`complex`), or predict protein–ligand binding affinity only (`affinity`). |
+| `--affinity` | Off | Also predict and log protein–ligand binding affinity. See [affinity inference](affinity-inference.md). |
 | `--seeds` | `1` | One or more unique positive complex inference seeds. |
 | `--apo-config` | Built-in defaults | YAML settings for apo batching and AtlasFold sampling. |
 | `--num-apos` | `1` | Generated apos per protein entry per inference seed without shared seeds (1–5). |

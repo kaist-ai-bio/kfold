@@ -23,7 +23,6 @@ from kfold.data.types.model_input import FoldingInput
 from kfold.model.model import KFold, KFoldConfig
 from kfold.model.modules.apo_execution import ApoOutput, run_apo_joint
 from kfold.model.modules.apo_features import fill_missing_apo_features
-from kfold.model.modules.apo_repr_mix import ResidualSetMixer
 from kfold.model.modules.ecsi import ECSISOARConfig
 from kfold.utils.runtime import is_cuequivariance_installed
 
@@ -116,28 +115,14 @@ class KFoldForTrain(KFold):
         self.refine_stack = torch.compile(self.refine_stack, **opts)
         self.score_model.do_compile(**opts)
         self.confidence_head.do_compile(**opts)
-        if self.apo_repr_mix is not None:
-            # Compile each learned adapter's call in place. Wrapping the parent
-            # would insert _orig_mod into the audited group/checkpoint names.
-            adapters = [self.apo_repr_mix.structure_z]
-            relation = self.apo_repr_mix.confidence_relation
-            if relation is not None:
-                adapters.extend(
-                    (
-                        relation.confidence_z,
-                        relation.confidence_s,
-                        self.apo_repr_mix.apo_selector,
-                    )
-                )
-            else:
-                adapters.extend(
-                    (self.apo_repr_mix.confidence_z, self.apo_repr_mix.confidence_s)
-                )
-            for adapter in adapters:
-                if isinstance(adapter, ResidualSetMixer):
-                    adapter.do_compile(**opts)
-                else:
-                    adapter.compile(**opts)
+        self.apo_repr_mix.structure_z.do_compile(**opts)
+        relation = self.apo_repr_mix.confidence_relation
+        for adapter in (
+            relation.confidence_z,
+            relation.confidence_s,
+            self.apo_repr_mix.apo_selector,
+        ):
+            adapter.compile(**opts)
 
     def _get_model_module(self, module: torch.nn.Module | None) -> torch.nn.Module | None:
         """Return the underlying module when a compiled wrapper is not used."""
@@ -161,9 +146,9 @@ class KFoldForTrain(KFold):
         encoder = self._get_model_module(self.prot_struct_encoder)
         if encoder is None:
             return None, {}
-        features = {} if self.apo_repr_mix is not None else None
+        features = {}
         single = encoder(f_input, feature_taps=features)
-        return single, features if features is not None else {}
+        return single, features
 
     @torch.no_grad()
     def collect_apo_features(
@@ -392,99 +377,88 @@ class KFoldForTrain(KFold):
             f_input, num_recycles, encoded.lm_single, grad_recurrence_steps
         )
         z = z.float()
-        z_conf, lm_conf = z, s_lm
-        apo_context = None
-        self.last_apo_mix_assignments = None
-        if self.apo_repr_mix is not None:
-            apo_output = run_apo_joint(
-                self,
-                f_input,
-                encoded,
-                z,
-                num_recycles,
-                training=self.training,
-            )
-            z = apo_output.structure_pair
-            z_conf = apo_output.confidence_pair
-            lm_conf = apo_output.confidence_single
-            apo_context = apo_output.context
-            self.last_apo_mix_assignments = apo_output.assignments
-        apo_relation = getattr(self.apo_repr_mix, "confidence_relation", None)
+        apo_output = run_apo_joint(
+            self,
+            f_input,
+            encoded,
+            z,
+            num_recycles,
+            training=self.training,
+        )
+        z = apo_output.structure_pair
+        z_conf = apo_output.confidence_pair
+        lm_conf = apo_output.confidence_single
+        apo_context = apo_output.context
+        self.last_apo_mix_assignments = apo_output.assignments
+        apo_relation = self.apo_repr_mix.confidence_relation
 
         if train_trunk:
             # Distogram head
             dict_out["distogram"] = self.distogram_head(z)
-            if self.patch_pair_geometry_head is not None:
-                patch_geometry_out = self.patch_pair_geometry_head(f_input, z)
-                if patch_geometry_out:
-                    dict_out["patch_geometry"] = patch_geometry_out
+            patch_geometry_out = self.patch_pair_geometry_head(f_input, z)
+            if patch_geometry_out:
+                dict_out["patch_geometry"] = patch_geometry_out
 
-        if train_diffusion_head or self.apo_repr_mix is not None:
-            # Diffusion head
-            _z = z
-            drop_rate = self.config.diffusion_conditioning_drop_rate
-            if drop_rate > 0.0:
-                drop_conditioning = torch.rand(batch_size, device=device) < drop_rate
-                mask = ~drop_conditioning
-                _z = z * mask[:, None, None, None]
+        # Diffusion head
+        _z = z
+        drop_rate = self.config.diffusion_conditioning_drop_rate
+        if drop_rate > 0.0:
+            drop_conditioning = torch.rand(batch_size, device=device) < drop_rate
+            mask = ~drop_conditioning
+            _z = z * mask[:, None, None, None]
 
-            # Forward pass through diffusion head for training.
-            with torch.autocast(device.type, enabled=False):
-                dict_out["diffusion"] = self.diffusion_head.training_step(
-                    f_input,
-                    s_inputs,
-                    _z,
-                    diffusion_batch_size,
-                    soar_config,
-                )
-
-        if train_confidence_module or self.apo_repr_mix is not None:
-            # Stop gradients to input features and trunk outputs.
-            # Sample structures with diffusion mini-rollout.
-            sample_input, sample_z = f_input, z
-            if apo_relation is not None:
-                sample_input, sample_z, utility_branch = self._select_utility_rollout(
-                    f_input, z, apo_output
-                )
-                dict_out["apo_utility"] = {
-                    "scores": self.apo_repr_mix.apo_selector(
-                        f_input, apo_context, s_inputs
-                    ),
-                    "branch_index": utility_branch,
-                    "valid": apo_context["valid"],
-                }
-            with torch.no_grad(), torch.autocast(device.type, enabled=False):
-                coordinates = self.diffusion_head.sample_structure(
-                    f_input=sample_input,
-                    s_inputs=s_inputs,
-                    z=sample_z,
-                    num_steps=num_mini_rollout_steps,
-                    num_samples=num_mini_rollout_samples,
-                )["coordinates"]  # [B, N_samples, Latom, 3]
-            dict_out["sample"] = {
-                "coordinates": coordinates,
-            }
-            _s_inputs = s_inputs.detach()
-            _s_lm = lm_conf if self.apo_repr_mix is not None else s_lm.detach()
-            _z = z_conf if self.apo_repr_mix is not None else z.detach()
-
-            # Randomly drop conditioning information for confidence head.
-            drop_rate = self.config.confidence_conditioning_drop_rate
-            if drop_rate > 0.0:
-                drop_conditioning = torch.rand(batch_size, device=device) < drop_rate
-                mask = ~drop_conditioning
-                _z = _z * mask[:, None, None, None]
-
-            # Forward pass through confidence head
-            dict_out["confidence"] = self.confidence_head(
+        # Forward pass through diffusion head for training.
+        with torch.autocast(device.type, enabled=False):
+            dict_out["diffusion"] = self.diffusion_head.training_step(
                 f_input,
-                _s_inputs,
-                _s_lm,
+                s_inputs,
                 _z,
-                coordinates,
-                apo_relation=apo_relation,
-                apo_context=apo_context,
+                diffusion_batch_size,
+                soar_config,
             )
+
+        # Stop gradients to input features and trunk outputs.
+        # Sample structures with diffusion mini-rollout.
+        sample_input, sample_z, utility_branch = self._select_utility_rollout(
+            f_input, z, apo_output
+        )
+        dict_out["apo_utility"] = {
+            "scores": self.apo_repr_mix.apo_selector(f_input, apo_context, s_inputs),
+            "branch_index": utility_branch,
+            "valid": apo_context["valid"],
+        }
+        with torch.no_grad(), torch.autocast(device.type, enabled=False):
+            coordinates = self.diffusion_head.sample_structure(
+                f_input=sample_input,
+                s_inputs=s_inputs,
+                z=sample_z,
+                num_steps=num_mini_rollout_steps,
+                num_samples=num_mini_rollout_samples,
+            )["coordinates"]  # [B, N_samples, Latom, 3]
+        dict_out["sample"] = {
+            "coordinates": coordinates,
+        }
+        _s_inputs = s_inputs.detach()
+        _s_lm = lm_conf
+        _z = z_conf
+
+        # Randomly drop conditioning information for confidence head.
+        drop_rate = self.config.confidence_conditioning_drop_rate
+        if drop_rate > 0.0:
+            drop_conditioning = torch.rand(batch_size, device=device) < drop_rate
+            mask = ~drop_conditioning
+            _z = _z * mask[:, None, None, None]
+
+        # Forward pass through confidence head
+        dict_out["confidence"] = self.confidence_head(
+            f_input,
+            _s_inputs,
+            _s_lm,
+            _z,
+            coordinates,
+            apo_relation=apo_relation,
+            apo_context=apo_context,
+        )
 
         return dict_out
 
@@ -532,24 +506,20 @@ class KFoldForTrain(KFold):
         encoded = self.encode_input(f_input)
         s_inputs, s_lm, z = self.run_trunk(f_input, num_recycles, encoded.lm_single)
         z = z.float()
-        z_conf, lm_conf = z, s_lm
-        apo_context = None
-        self.last_apo_mix_assignments = None
-        if self.apo_repr_mix is not None:
-            apo_output = run_apo_joint(
-                self,
-                f_input,
-                encoded,
-                z,
-                num_recycles,
-                training=self.training,
-            )
-            z = apo_output.structure_pair
-            z_conf = apo_output.confidence_pair
-            lm_conf = apo_output.confidence_single
-            apo_context = apo_output.context
-            self.last_apo_mix_assignments = apo_output.assignments
-        apo_relation = getattr(self.apo_repr_mix, "confidence_relation", None)
+        apo_output = run_apo_joint(
+            self,
+            f_input,
+            encoded,
+            z,
+            num_recycles,
+            training=self.training,
+        )
+        z = apo_output.structure_pair
+        z_conf = apo_output.confidence_pair
+        lm_conf = apo_output.confidence_single
+        apo_context = apo_output.context
+        self.last_apo_mix_assignments = apo_output.assignments
+        apo_relation = self.apo_repr_mix.confidence_relation
 
         # Distogram head
         dict_out["distogram"] = self.distogram_head.forward_inference(f_input, z)
@@ -576,10 +546,9 @@ class KFoldForTrain(KFold):
             apo_relation=apo_relation,
             apo_context=apo_context,
         )
-        if apo_relation is not None:
-            dict_out["apo_utility"] = {
-                "scores": self.apo_repr_mix.apo_selector(f_input, apo_context, s_inputs),
-            }
+        dict_out["apo_utility"] = {
+            "scores": self.apo_repr_mix.apo_selector(f_input, apo_context, s_inputs),
+        }
         # Remove batch dimension from outputs for validation
         dict_out = {
             k: {kk: vv.squeeze(0) for kk, vv in v.items()} for k, v in dict_out.items()
