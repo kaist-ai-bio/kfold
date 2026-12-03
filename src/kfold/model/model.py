@@ -39,13 +39,19 @@ from kfold.model.modules import (
     tri_stack,
 )
 from kfold.model.modules.affinity_pairformer import JointAffinityHead
-from kfold.model.modules.apo_execution import run_apo_joint
-from kfold.model.modules.apo_features import EncoderOutput, fill_missing_apo_features
+from kfold.model.modules.apo_features import (
+    ApoOutput,
+    ApoRollout,
+    EncoderOutput,
+    build_apo_context,
+    fill_missing_apo_features,
+    make_apo_branches,
+    select_apo_structure_features,
+)
 from kfold.model.modules.apo_repr_mix import (
     ApoRepresentationMixers,
     ApoReprMixConfig,
 )
-from kfold.model.modules.apo_selection import ScoredApoCombinations
 from kfold.model.primitives import LayerNorm, Linear, LinearNoBias
 from kfold.utils.config import resolve_config
 from kfold.utils.runtime import select_kernel_backend
@@ -446,13 +452,13 @@ class KFold(torch.nn.Module):
             - confidence: predicted confidence metrics from confidence head.
             - affinity: shared affinity scores, when requested.
         """
-        dict_out: dict[str, dict[str, torch.Tensor]] = {}
-
         if f_input.batch_size != 1:
             # TODO: Support batched inference.
             raise NotImplementedError(
                 "Batched input with batch_size > 1 is not supported for inference yet."
             )
+
+        dict_out: dict[str, dict[str, torch.Tensor]] = {}
 
         encoded = self.encode_input(f_input)
 
@@ -464,8 +470,9 @@ class KFold(torch.nn.Module):
             # The affinity head uses the single trunk before apo mixing.
             dict_out.update(self.run_affinity_head(f_input, s_inputs, s_lm, z))
 
-        apo_output = run_apo_joint(
-            self,
+        z_conf = z.detach()
+        lm_conf = encoded.lm_single.detach()
+        apo_output = self.run_apo_adapter(
             f_input,
             encoded,
             z,
@@ -473,8 +480,6 @@ class KFold(torch.nn.Module):
             apo_adapter=self.use_apo_adapter,
         )
         z = apo_output.structure_pair
-        lm_conf = apo_output.confidence_single
-        z_conf = apo_output.confidence_pair
         apo_context = apo_output.context
 
         if return_embeddings:
@@ -522,8 +527,15 @@ class KFold(torch.nn.Module):
         return_distogram: bool = False,
     ) -> dict[str, dict[str, torch.Tensor]]:
         """Predict affinity from a single trunk without sampling structures."""
+        if f_input.batch_size != 1:
+            # TODO: Support batched inference.
+            raise NotImplementedError(
+                "Batched input with batch_size > 1 is not supported for inference yet."
+            )
+
         encoded = self.encode_input(f_input)
         s_inputs, s_lm, z = self.run_trunk(f_input, num_recycles, encoded.lm_single)
+        z = z.float()
         out = self.run_affinity_head(
             f_input, s_inputs, s_lm, z, return_distogram=return_distogram
         )
@@ -551,11 +563,44 @@ class KFold(torch.nn.Module):
             out["distogram"] = distogram
         return out
 
-    @torch.no_grad()
-    def score_apo_combinations(self, f_input: FoldingInput) -> ScoredApoCombinations:
-        """Encode structures and score a B=1 pool without a sequence LM or trunk."""
-        from kfold.model.modules.apo_selection import score_apo_combinations
+    def run_apo_adapter(
+        self,
+        f_input: FoldingInput,
+        encoded: EncoderOutput,
+        z: torch.Tensor,
+        num_recycles: int,
+        *,
+        training: bool = False,
+        apo_adapter: bool = True,
+    ) -> ApoOutput:
+        """Prepare apo branches, collect confidence evidence, and mix representations.
 
+        Parameters
+        ----------
+        f_input : FoldingInput
+            Batched complex input.
+        encoded : EncoderOutput
+            Sequence and structure features shared with the base trunk.
+        z : torch.Tensor
+            Base trunk pair representation.
+        num_recycles : int
+            Apo trunk recycle count during training. Inference uses two recycles.
+        training : bool
+            Use training combination limits and retain branches for utility rollouts.
+        apo_adapter : bool
+            Run additional apo trunks and mix their representations. When false,
+            collect confidence evidence only; this mode is inference-only.
+
+        Returns
+        -------
+        ApoOutput
+            Pair representation, confidence context, and optional training rollout.
+            Apo preparation preserves the caller's generation RNG state.
+        """
+        config = self.apo_repr_mix_config
+        cap = config.max_combinations if training else 3
+        if training and not apo_adapter:
+            raise ValueError("Skipping apo trunks is inference-only")
         device = f_input.device
         devices = (
             [device.index if device.index is not None else torch.cuda.current_device()]
@@ -563,8 +608,57 @@ class KFold(torch.nn.Module):
             else []
         )
         with torch.random.fork_rng(devices=devices):
-            _, structure_features = self.encode_structure(f_input)
-        return score_apo_combinations(self, f_input, structure_features)
+            # Select complete-complex branches and their frozen structure features.
+            with torch.no_grad():
+                branches, valid, assignments = make_apo_branches(
+                    f_input, cap, config.train_max_apo if training else None
+                )
+                branch_features = [
+                    select_apo_structure_features(
+                        f_input, encoded.apo_features, assignments, index
+                    )
+                    for index in range(len(branches))
+                ]
+                pair_outputs, taps = [], []
+                for branch, features in zip(branches, branch_features, strict=True):
+                    if apo_adapter:
+                        s_lm = encoded.sequence_single
+                        if "apo_single" in features:
+                            raw = features["apo_single"]
+                            count = features["apo_single_mask"].sum(1).clamp_min(1)
+                            structure = raw.sum(1) / count[..., None]
+                            s_lm = s_lm + self.prot_struct_to_s_lm(structure)
+                        capture = dict(features)
+                        with torch.random.fork_rng(devices=devices):
+                            _, branch_s, branch_z = self.run_trunk(
+                                branch,
+                                num_recycles if training else 2,
+                                s_lm,
+                                feature_taps=capture,
+                            )
+                        taps.append(fill_missing_apo_features(capture, branch, branch_s))
+                        pair_outputs.append(branch_z.detach())
+                    else:
+                        with torch.random.fork_rng(devices=devices):
+                            taps.append(
+                                self.collect_apo_features(
+                                    branch, encoded.lm_single, features
+                                )
+                            )
+                if apo_adapter:
+                    stacked_branch_z = torch.stack(pair_outputs, 1)
+                context = build_apo_context(f_input, branches, valid, taps, z)
+
+            # Only the mixer is trainable; the base and branch trunks stay detached.
+            structure = z.detach()
+            rollout = None
+            if apo_adapter:
+                structure = self.apo_repr_mix.structure_z(
+                    structure, stacked_branch_z, valid
+                )
+                if training:
+                    rollout = ApoRollout(branches, stacked_branch_z, valid)
+            return ApoOutput(structure, context, rollout)
 
     @torch.no_grad()
     def collect_apo_features(

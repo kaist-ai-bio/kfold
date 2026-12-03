@@ -21,8 +21,7 @@ import torch.nn.functional as F
 
 from kfold.data.types.model_input import FoldingInput
 from kfold.model.model import KFold, KFoldConfig
-from kfold.model.modules.apo_execution import ApoOutput, run_apo_joint
-from kfold.model.modules.apo_features import fill_missing_apo_features
+from kfold.model.modules.apo_features import ApoOutput, fill_missing_apo_features
 from kfold.model.modules.ecsi import ECSISOARConfig
 from kfold.utils.runtime import is_cuequivariance_installed
 
@@ -377,8 +376,9 @@ class KFoldForTrain(KFold):
             f_input, num_recycles, encoded.lm_single, grad_recurrence_steps
         )
         z = z.float()
-        apo_output = run_apo_joint(
-            self,
+        z_conf = z.detach()
+        lm_conf = encoded.lm_single.detach()
+        apo_output = self.run_apo_adapter(
             f_input,
             encoded,
             z,
@@ -386,8 +386,6 @@ class KFoldForTrain(KFold):
             training=self.training,
         )
         z = apo_output.structure_pair
-        z_conf = apo_output.confidence_pair
-        lm_conf = apo_output.confidence_single
         apo_context = apo_output.context
         apo_relation = self.apo_repr_mix.confidence_relation
 
@@ -505,8 +503,9 @@ class KFoldForTrain(KFold):
         encoded = self.encode_input(f_input)
         s_inputs, s_lm, z = self.run_trunk(f_input, num_recycles, encoded.lm_single)
         z = z.float()
-        apo_output = run_apo_joint(
-            self,
+        z_conf = z.detach()
+        lm_conf = encoded.lm_single.detach()
+        apo_output = self.run_apo_adapter(
             f_input,
             encoded,
             z,
@@ -514,8 +513,6 @@ class KFoldForTrain(KFold):
             training=self.training,
         )
         z = apo_output.structure_pair
-        z_conf = apo_output.confidence_pair
-        lm_conf = apo_output.confidence_single
         apo_context = apo_output.context
         apo_relation = self.apo_repr_mix.confidence_relation
 

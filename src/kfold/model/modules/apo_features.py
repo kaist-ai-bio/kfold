@@ -54,12 +54,21 @@ class EncoderOutput:
 
 
 @dataclass
-class ApoBranches:
-    """Selected complete-complex assignments and their structure features."""
+class ApoRollout:
+    """Frozen branch inputs retained together for training utility targets."""
 
-    inputs: list[FoldingInput]
-    valid: torch.Tensor
-    features: list[dict[str, torch.Tensor]]
+    inputs: list[FoldingInput]  # K complete-complex inputs
+    pair: torch.Tensor  # (B, K, N, N, C)
+    valid: torch.Tensor  # (B, K)
+
+
+@dataclass
+class ApoOutput:
+    """Adapted pair representation, confidence context, and optional training rollout."""
+
+    structure_pair: torch.Tensor
+    context: ApoContext
+    rollout: ApoRollout | None = None  # Present only for relation-adapter training.
 
 
 def sample_combinations(
@@ -241,3 +250,39 @@ def select_apo_structure_features(f, features, assignments, branch_index):
     )
     mask = features["apo_single_mask"].gather(1, indices)
     return {"apo_single": single, "apo_single_mask": mask}
+
+
+@torch.no_grad()
+def build_apo_context(
+    f: FoldingInput,
+    branches: list[FoldingInput],
+    valid: torch.Tensor,
+    taps: list[dict[str, torch.Tensor]],
+    reference: torch.Tensor,
+) -> ApoContext:
+    """Assemble shared confidence evidence and selected apo geometry."""
+    features = {
+        name: torch.cat([tap[name] for tap in taps], 1)
+        for name in ("apo_single", "apo_single_mask", "apo_pair", "apo_pair_mask")
+    }
+    if f.token.apo_repr_coords.shape[2] == 0:
+        coords = reference.new_zeros(f.batch_size, len(branches), reference.shape[1], 3)
+        masks = torch.zeros(coords.shape[:-1], dtype=torch.bool, device=f.device)
+    else:
+        coords = torch.stack(
+            [branch.token.apo_repr_coords[:, :, 0] for branch in branches], 1
+        )
+        masks = torch.stack(
+            [branch.token.apo_repr_mask[:, :, 0] for branch in branches], 1
+        )
+    geom_mask = features["apo_pair_mask"] & masks[..., :, None] & masks[..., None, :]
+    distance = torch.cdist(coords.float(), coords.float())
+    return ApoContext(
+        apo_single=features["apo_single"],
+        apo_single_mask=features["apo_single_mask"],
+        apo_pair=features["apo_pair"],
+        apo_pair_mask=features["apo_pair_mask"],
+        apo_distance=distance.masked_fill(~geom_mask, 0).detach(),
+        apo_distance_mask=geom_mask,
+        valid=valid,
+    )
