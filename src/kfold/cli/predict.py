@@ -253,8 +253,6 @@ def _load_queries(args: argparse.Namespace) -> list[Query]:
     for name in ("num_samples", "num_recycles", "num_steps"):
         if getattr(args, name) < 1:
             raise ValueError(f"--{name.replace('_', '-')} must be positive.")
-    if args.stage == "affinity" and args.disable_struct_encoder:
-        raise ValueError("Affinity prediction requires the apo structure encoder.")
 
     # Discover query files from a single file or directory.
     if args.input.is_dir():

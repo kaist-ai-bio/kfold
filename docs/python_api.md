@@ -70,6 +70,8 @@ Triton requires CUDA and supports inference only.
 
 With `cpu_offload=True`, use the returned model directly with `KFoldRunner`; calling `.cuda()` or `.to("cuda")` afterward moves the offloaded encoders back to GPU.
 
+See the [inference options](inference.md#command-line-options) for the quality, runtime, and memory tradeoffs of the apo adapter and structure encoder.
+
 ### Runner initialization
 
 `KFoldRunner()` can be reused across queries and seeds.

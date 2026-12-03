@@ -29,6 +29,7 @@ kfold --stage affinity --input query.yaml --out-dir predictions --seeds 1
 This stage prepares any required apo structures and predicts affinity without generating complex structures or confidence scores.
 Folding uses 10 recycling iterations by default; the affinity-only stage uses 3.
 Set `--num-recycles` explicitly to use the same number in both modes.
+The structure encoder can be disabled with `--disable-struct-encoder` in either mode; this may change affinity scores.
 
 Both modes log affinity scores and write them to `predictions/my_complex/my_complex_seed-1/affinity.json`.
 During folding, queries without a single protein chain and one non-covalent ligand produce a warning and continue with structure prediction only.

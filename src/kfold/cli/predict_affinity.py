@@ -114,6 +114,7 @@ def _worker(
         args.model_path,
         device=device,
         cache_dir=args.cache_dir,
+        use_struct_encoder=not args.disable_struct_encoder,
         use_rna_encoder=not args.disable_rna_encoder,
         cpu_offload=args.cpu_offload,
         kernel_backend=args.kernel_backend,
