@@ -268,6 +268,20 @@ def _load_queries(args: argparse.Namespace) -> list[Query]:
 
     # Load queries and reject names that would share an output directory.
     queries = [Query.load(path) for path in paths]
+    if any(query.constraints for query in queries):
+        if args.stage == "affinity":
+            raise ValueError(
+                "Pocket and Contact constraints require a structure prediction stage."
+            )
+        if args.stage in ("all", "complex"):
+            if args.kernel_backend != "torch":
+                raise ValueError(
+                    "Specify --kernel torch when predicting structures with constraints."
+                )
+            if args.num_samples < 2 or args.num_steps < 3:
+                raise ValueError(
+                    "Constraints require --num-samples >= 2 and --num-steps >= 3."
+                )
     names = set()
     for query in queries:
         if query.name in names:
@@ -335,9 +349,6 @@ def run(args: argparse.Namespace) -> None:
             "Set OMP_NUM_THREADS=1 to avoid this slowdown."
         )
 
-    # Populate the shared cache before any GPU worker loads a model.
-    _download_models(args.model_path, args.cache_dir)
-
     input_path = args.input.resolve()
     output_path = args.out_dir.resolve()
     if not input_path.exists():
@@ -347,12 +358,14 @@ def run(args: argparse.Namespace) -> None:
     logger.info("Input path: %s", input_path)
     logger.info("Output path: %s", output_path)
 
+    queries = _load_queries(args)
+
+    # Populate the shared cache before any GPU worker loads a model.
+    _download_models(args.model_path, args.cache_dir)
+
     # Resolve the kernel backend, preferring Triton when unspecified.
     args.kernel_backend = select_kernel_backend(args.kernel_backend)
     logger.info("Kernel backend: %s.", args.kernel_backend)
-
-    # Load queries
-    queries = _load_queries(args)
 
     # Disable Hugging Face progress bars to avoid cluttering the output.
     disable_progress_bars()

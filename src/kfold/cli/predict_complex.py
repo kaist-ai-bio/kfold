@@ -47,6 +47,11 @@ def _load_prepared_query(query: Query, apo_dir: Path) -> Query:
     prepared = Query.load(apo_dir / "query.json")
     if prepared.name != query.name:
         raise ValueError(f"Prepared query name does not match {query.name}.")
+    if prepared.constraints != query.constraints:
+        raise ValueError(
+            f"Constraints differ from the prepared query in {apo_dir}. "
+            "Use a new output directory or prepare apo again with --overwrite."
+        )
     if any(not entry.apo for entry in prepared.protein_entries):
         raise ValueError(f"Prepared query has missing apo structures: {apo_dir}.")
     return prepared
@@ -64,7 +69,7 @@ def dry_run(args: argparse.Namespace, queries: list[Query]) -> None:
             if args.stage == "complex":
                 _load_prepared_query(query, apo_dir)
             elif apo_ready and not args.overwrite:
-                Query.load(apo_dir / "query.json")
+                _load_prepared_query(query, apo_dir)
 
             if (job_dir / "done.txt").is_file() and not args.overwrite and apo_ready:
                 continue
@@ -89,13 +94,9 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
         for seed in args.seeds:
             job_dir = args.out_dir / query.name / f"{query.name}_seed-{seed}"
             apo_dir = job_dir.parent if args.share_apo_seeds is not None else job_dir
-            if (
-                (job_dir / "done.txt").is_file()
-                and not args.overwrite
-                and is_apo_prepared(query, apo_dir)
-            ):
-                continue
             prepared = _load_prepared_query(query, apo_dir)
+            if (job_dir / "done.txt").is_file() and not args.overwrite:
+                continue
             pending.append((prepared, seed, job_dir))
 
     n_jobs = len(queries) * len(args.seeds)

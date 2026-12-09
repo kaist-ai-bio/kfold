@@ -462,6 +462,11 @@ class KFoldRunner:
         if num_apos > 5:
             raise ValueError("num_apos must be between 1 and 5.")
 
+        if query.constraints and self.model.kernel_backend != "torch":
+            raise ValueError(
+                "Pocket and Contact steering require the torch kernel backend."
+            )
+
         prediction_start = perf_counter()
         query = copy.deepcopy(query)
         # Validate the query and load provided candidates.
@@ -591,6 +596,22 @@ class KFoldRunner:
             logger.warning("%s: disabling affinity because %s.", query.name, reason)
             compute_affinity = False
 
+        steering = terminal_correction = None
+        if query.constraints:
+            if self.model.kernel_backend != "torch":
+                raise ValueError(
+                    "Pocket and Contact steering require the torch kernel backend."
+                )
+            from kfold.inference.steering import bind_steering
+
+            steering = bind_steering(item)
+            if steering.contact_bounds:
+                from kfold.inference.steering_terminal import make_terminal_correction
+
+                terminal_correction = make_terminal_correction(
+                    struct, steering.contact_bounds, steering.pocket_bounds
+                )
+
         # Transfer features to the model device, retaining unpadded output sizes.
         f_input = f_input.to(self.device)
         n_atoms = struct.num_atoms
@@ -613,6 +634,8 @@ class KFoldRunner:
                 return_embeddings=return_embeddings,
                 return_distogram=return_distogram,
                 return_traj=return_trajectory,
+                steering=steering,
+                terminal_correction=terminal_correction,
             )
 
         # Remove coordinate padding and transfer predictions to CPU arrays.

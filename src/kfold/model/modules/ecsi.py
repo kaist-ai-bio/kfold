@@ -21,6 +21,8 @@ Models the transition from source (apo) to target (holo) conformations.
 
 import dataclasses
 import math
+from collections.abc import Callable
+from functools import partial
 from typing import Literal, TypeVar
 
 import numpy as np
@@ -36,6 +38,7 @@ from kfold.utils.geometry.random_augment import (
 )
 from kfold.utils.geometry.rigid_align import get_rigid_transform_torch
 
+from .particle_guidance import ParticleGuidance, ParticleWeights, select_particles
 from .score_model import DiffusionModule
 
 _T = TypeVar("_T", float, torch.Tensor)
@@ -53,6 +56,11 @@ def _sqrt(t: _T) -> _T:
 def _log(t: _T) -> _T:
     log = torch.log if isinstance(t, torch.Tensor) else math.log
     return log(_clip(t, eps=1e-10))  # type: ignore
+
+
+def _autograd_input(tensor: torch.Tensor) -> torch.Tensor:
+    tensor = tensor.detach()
+    return tensor.clone() if tensor.is_inference() else tensor
 
 
 # === Custom rigid align function === #
@@ -474,12 +482,19 @@ class KFoldECSI:
         num_samples: int = 1,
         chunk_size: int | None = None,
         return_traj: bool = False,
+        *,
+        steering: ParticleGuidance | None = None,
+        terminal_correction: (
+            Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None
+        ) = None,
     ) -> dict[str, torch.Tensor]:
         r"""Sample structures via ECSI sampling.
 
         Applies forward-pinned churn and Euler-Maruyama ECSI SDE updates, then
         switches to SI ODE at sde_end_time. The eta parameter controls
-        SDE stochasticity.
+        SDE stochasticity. A resolved steering configuration enables TDS and
+        selects the constraint-specific SI transition. The terminal correction,
+        when supplied, runs after the final TDS draw.
 
         The high-time sampling SDE is:
         dX_t = b(t, X_t, x_T) dt + \sqrt{2\epsilon_t} dW_t
@@ -492,6 +507,15 @@ class KFoldECSI:
         """
         model = self.score_model
 
+        if steering is not None:
+            if num_samples < 2:
+                raise ValueError("TDS steering requires at least two samples.")
+            if num_steps < 3 or self.eta <= 0:
+                raise ValueError(
+                    "TDS steering requires at least three sampling steps "
+                    "and a stochastic ECSI transition."
+                )
+
         # Get the exact production schedule (from t_max toward t_min).
         times = self.get_sampling_schedule(num_steps)
 
@@ -499,24 +523,54 @@ class KFoldECSI:
         x_T = self.sample_prior(f_input, num_samples)  # (B, N, Natom, 3)
         x_t = x_T.clone()
         mask = f_input.atom.pad_mask[..., None, :]  # (B, 1, Natom)
+        particles = ParticleWeights(steering, x_t) if steering is not None else None
+        first_ode_step = None if steering is None else steering.first_ode_step(num_steps)
 
         # Compute time-independent variables
         z = model.get_pair_conditioning(f_input, z)
         q, c, p = model.get_atom_embeddings(f_input, z)
         pair_bias = model.get_pair_bias(z)
 
-        def run_step(x_t: torch.Tensor, t: float) -> torch.Tensor:
+        if steering is not None:
+            with torch.inference_mode(False):
+                q, c, p, pair_bias = map(_autograd_input, (q, c, p, pair_bias))
+
+        def run_step(
+            x_t: torch.Tensor, t: float, *, guided: bool
+        ) -> tuple[torch.Tensor, torch.Tensor | None]:
             c_noise = torch.tensor(self.c_noise(t), device=s_inputs.device)
             s = model.get_single_conditioning(s_inputs, c_noise.view(1, 1))
-            return self.inference_step(
-                f_input, x_t, x_T, t, q, c, p, s, pair_bias, chunk_size
-            )
+            if not guided or steering is None:
+                prediction = self.inference_step(
+                    f_input, x_t, x_T, t, q, c, p, s, pair_bias, chunk_size
+                )
+                return prediction, None
+
+            # Differentiate the eval-mode denoiser one particle at a time.
+            estimates, scores = [], []
+            with torch.inference_mode(False), torch.enable_grad():
+                s = _autograd_input(s)
+                priors = x_T.split(1, dim=1)
+                for noisy, prior in zip(x_t.split(1, dim=1), priors, strict=True):
+                    noisy = noisy.detach().clone().requires_grad_(True)
+                    prediction = self.inference_step(
+                        f_input, noisy, _autograd_input(prior), t, q, c, p, s, pair_bias
+                    )
+                    score = steering.proposal_scores(prediction, noisy)
+                    estimates.append(prediction.detach())
+                    scores.append(torch.stack(score, dim=-1).detach())
+            return torch.cat(estimates, dim=1), torch.cat(scores, dim=1)
 
         traj: list[torch.Tensor] = []
 
         def append_traj(x_t: torch.Tensor):
             if return_traj:
                 traj.append(x_t.cpu())
+
+        def resample_traj(parents: torch.Tensor) -> None:
+            if traj:
+                cpu_parents = parents.cpu()
+                traj[:] = [select_particles(frame, cpu_parents) for frame in traj]
 
         # Sampling loop
         append_traj(x_t)
@@ -529,8 +583,16 @@ class KFoldECSI:
 
             x_noisy, t = self._apply_forward_pinned_churn(x_t, x_T, mask, t)
 
-            # Get denoised prediction \hat{x}_0
-            x_0_hat = run_step(x_noisy, t)
+            # Pocket-only extends the stochastic phase to at least 90%.
+            # Contact-only and joint steering begin SI at 73%.
+            use_ode = t <= self.sde_end_time
+            if steering is not None and first_ode_step is not None:
+                use_ode = step_idx >= first_ode_step and (
+                    use_ode or not steering.pocket_only
+                )
+            progress = step_idx / max(num_steps - 1, 1)
+            observe = steering is not None and steering.observes_weights(progress)
+            x_0_hat, scores = run_step(x_noisy, t, guided=observe and not use_ode)
 
             # Rotate x_0_hat toward x_t before centering.
             x_0_hat = custom_rigid_align(x_0_hat, x_noisy, mask, rotation_only=True)
@@ -538,7 +600,23 @@ class KFoldECSI:
             # Centering the predicted x_0_hat
             x_0_hat = do_centering(x_0_hat, mask=mask)
 
-            use_ode = t <= self.sde_end_time
+            if observe and particles is not None:
+                particles.observe(x_0_hat)
+                if step_idx % 3 == 0 and step_idx + 1 < num_steps:
+                    parents = particles.resample()
+                    if parents is not None:
+                        x_noisy = select_particles(x_noisy, parents)
+                        x_0_hat = select_particles(x_0_hat, parents)
+                        x_T = select_particles(x_T, parents)
+                        if scores is not None:
+                            scores = select_particles(scores, parents)
+                        resample_traj(parents)
+
+            update_options = {}
+            if particles is not None and scores is not None:
+                update_options["noise_transform"] = partial(
+                    particles.twist_noise, scores=scores, mask=mask
+                )
             x_t = self._update_step(
                 x_noisy,
                 x_0_hat,
@@ -548,8 +626,24 @@ class KFoldECSI:
                 t_next,
                 mode="ode" if use_ode else "sde",
                 equation="si" if use_ode else "ecsi",
+                **update_options,
             )
             append_traj(x_t)
+
+        if particles is not None:
+            if not particles.proposal_steps:
+                raise ValueError("The TDS window contained no stochastic ECSI update.")
+            # Replace the last denoised proxy with the reward of the final pose.
+            particles.observe(x_t)
+            parents = particles.resample()
+            if parents is not None:
+                x_t = select_particles(x_t, parents)
+                x_T = select_particles(x_T, parents)
+                resample_traj(parents)
+        if terminal_correction is not None:
+            x_t = terminal_correction(x_t, mask)
+            if traj:
+                traj[-1] = x_t.cpu()
 
         sample_out: dict[str, torch.Tensor] = {}
         sample_out["init_coordinates"] = x_T
@@ -632,6 +726,10 @@ class KFoldECSI:
         token_index = f_input.atom.token_index  # [B, Natom]
         atom_mask = f_input.atom.pad_mask  # [B, Natom]
         token_mask = f_input.token.pad_mask  # [B, L]
+        if torch.is_grad_enabled():
+            token_index, atom_mask, token_mask = map(
+                _autograd_input, (token_index, atom_mask, token_mask)
+            )
 
         c_in, c_skip, c_out = self._get_bridge_scalings(t)  # [B, N]
 
@@ -741,6 +839,8 @@ class KFoldECSI:
         t_next: float,
         mode: Literal["ode", "sde"] = "ode",
         equation: Literal["si", "ecsi"] = "si",
+        *,
+        noise_transform: Callable[[torch.Tensor, float], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Apply one SI or ECSI update using the specified ODE or SDE mode.
 
@@ -762,6 +862,8 @@ class KFoldECSI:
             Update mode. Defaults to ODE.
         equation : {"si", "ecsi"}, optional
             Equation for the update. Defaults to SI.
+        noise_transform : Callable, optional
+            Apply a proposal shift to the standard Gaussian in a stochastic update.
         """
         if mode not in {"ode", "sde"}:
             raise ValueError(f"Unknown sampler mode: {mode!r}.")
@@ -804,7 +906,10 @@ class KFoldECSI:
 
             # Euler-Maruyama update with decreasing time.
             dt = t - t_next
-            return x_t - self.step_scale * drift * dt + _sqrt(2 * eps * dt) * noise
+            std = _sqrt(2 * eps * dt)
+            if noise_transform is not None:
+                noise = noise_transform(noise, std)
+            return x_t - self.step_scale * drift * dt + std * noise
 
     # ============================================================
     # For training

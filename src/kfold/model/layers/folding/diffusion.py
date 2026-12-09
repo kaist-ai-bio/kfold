@@ -82,7 +82,7 @@ class PairConditioning(nn.Module):
         z : torch.Tensor
             Tensor of shape (B, Lt, Lt, c_z) containing conditioned pair embeddings.
         """
-        _add = partial(add, inplace=not self.training)
+        _add = partial(add, inplace=not self.training and not torch.is_grad_enabled())
 
         z = z.float()
         rel_pos_feats = self.rel_pos_encoding(f_input, z.dtype)
@@ -136,7 +136,7 @@ class SingleConditioning(nn.Module):
         s : torch.Tensor
             Tensor of shape (B, N, Lt, c_s) containing conditioned single embeddings.
         """
-        _add = partial(add, inplace=not self.training)
+        _add = partial(add, inplace=not self.training and not torch.is_grad_enabled())
 
         s = self.linear(s_inputs)  # [B, Lt, c_s]
 

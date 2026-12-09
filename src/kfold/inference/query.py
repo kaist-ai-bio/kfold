@@ -349,11 +349,113 @@ class Bond:
             raise ValueError("A bond must connect two different atoms.")
 
 
+TokenSelector = tuple[str, int | str]
+
+
+def _validate_selector(selector: TokenSelector) -> None:
+    if not isinstance(selector, tuple) or len(selector) != 2:
+        raise ValueError(
+            "A constraint token must be [chain_id, residue_index or atom_name]."
+        )
+    chain, position = selector
+    _validate_ids([chain])
+    if type(position) is int and position > 0:
+        return
+    if isinstance(position, str) and position and not any(c.isspace() for c in position):
+        return
+    raise ValueError("Use a positive 1-based residue index or a ligand atom name.")
+
+
+def _validate_distance(distance: float) -> None:
+    if type(distance) not in (int, float) or not 4.0 <= distance <= 20.0:
+        raise ValueError("Constraint max_distance must be a number between 4 and 20 Å.")
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PocketConstraint:
+    binder: str
+    contacts: tuple[TokenSelector, ...]
+    max_distance: float = 6.0
+
+    def __post_init__(self) -> None:
+        _validate_ids([self.binder])
+        _validate_distance(self.max_distance)
+        if not isinstance(self.contacts, tuple) or not self.contacts:
+            raise ValueError("A pocket requires at least one contact site.")
+        for site in self.contacts:
+            _validate_selector(site)
+            if site[0] == self.binder:
+                raise ValueError(
+                    "A Pocket contact must be on a chain other than its binder."
+                )
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ContactConstraint:
+    token1: TokenSelector
+    token2: TokenSelector
+    max_distance: float = 5.0
+
+    def __post_init__(self) -> None:
+        _validate_selector(self.token1)
+        _validate_selector(self.token2)
+        _validate_distance(self.max_distance)
+        if self.token1 == self.token2:
+            raise ValueError("A Contact must connect two different tokens.")
+
+
+Constraint = PocketConstraint | ContactConstraint
+
+
+def _parse_constraints(data: list) -> list[Constraint]:
+    if not isinstance(data, list):
+        raise ValueError("'constraints' must be a list.")
+
+    def selector(value) -> TokenSelector:
+        if not isinstance(value, list) or len(value) != 2:
+            raise ValueError(
+                "A constraint token must be [chain_id, residue_index or atom_name]."
+            )
+        return tuple(value)
+
+    constraints = []
+    for index, entry in enumerate(data):
+        try:
+            _check_fields(entry, set(), {"pocket", "contact"})
+            if len(entry) != 1:
+                raise ValueError("Each constraint must contain one pocket or contact.")
+            if "pocket" in entry:
+                fields = entry["pocket"]
+                _check_fields(fields, {"binder", "contacts"}, {"max_distance", "force"})
+                if not isinstance(fields["contacts"], list):
+                    raise ValueError("Pocket contacts must be a list of tokens.")
+                constraint = PocketConstraint(
+                    binder=fields["binder"],
+                    contacts=tuple(selector(site) for site in fields["contacts"]),
+                    max_distance=fields.get("max_distance", 6.0),
+                )
+            else:
+                fields = entry["contact"]
+                _check_fields(fields, {"token1", "token2"}, {"max_distance", "force"})
+                constraint = ContactConstraint(
+                    token1=selector(fields["token1"]),
+                    token2=selector(fields["token2"]),
+                    max_distance=fields.get("max_distance", 5.0),
+                )
+            if fields.get("force", True) is not True:
+                raise ValueError("Use force: true or omit force to apply a constraint.")
+            constraints.append(constraint)
+        except ValueError as error:
+            raise ValueError(f"constraints[{index}]: {error}") from error
+    return constraints
+
+
 @dataclasses.dataclass(kw_only=True)
 class Query:
     name: str
     sequences: list[Sequence]
     bonds: list[Bond] = dataclasses.field(default_factory=list)
+    constraints: list[Constraint] = dataclasses.field(default_factory=list)
 
     def validate_ccd_codes(self, valid_codes: Set[str]) -> None:
         """Check that explicit ligand and modification codes exist in the CCD.
@@ -399,6 +501,7 @@ class Query:
             raise ValueError("'sequences' must be a non-empty list.")
         # Validate sequence entries and collect unique chain IDs and lengths.
         chain_lengths = {}
+        ligand_chains = set()
         for entry in self.sequences:
             if not isinstance(entry, Sequence):
                 raise ValueError(f"Unsupported sequence object: {type(entry).__name__}.")
@@ -412,6 +515,8 @@ class Query:
                 ]
             else:
                 chains = [(chain_id, len(entry)) for chain_id in entry.id]
+            if isinstance(entry, LigandSequence):
+                ligand_chains.update(entry.id)
             for chain_id, length in chains:
                 if chain_id in chain_lengths:
                     raise ValueError(f"Duplicate chain ID: {chain_id!r}.")
@@ -435,6 +540,31 @@ class Query:
             if key in seen_bonds:
                 raise ValueError(f"Duplicate bond: {bond}.")
             seen_bonds.add(key)
+
+        if not isinstance(self.constraints, list):
+            raise ValueError("'constraints' must be a list.")
+        for constraint in self.constraints:
+            if isinstance(constraint, PocketConstraint):
+                if constraint.binder not in chain_lengths:
+                    raise ValueError(f"Unknown Pocket binder {constraint.binder!r}.")
+                selectors = constraint.contacts
+            elif isinstance(constraint, ContactConstraint):
+                selectors = (constraint.token1, constraint.token2)
+            else:
+                raise ValueError("Expected a PocketConstraint or ContactConstraint.")
+            for chain, position in selectors:
+                if chain not in chain_lengths:
+                    raise ValueError(f"Constraint references unknown chain ID {chain!r}.")
+                length = chain_lengths[chain]
+                if chain in ligand_chains:
+                    if length != 1 or not isinstance(position, str):
+                        raise ValueError(
+                            f"Use an atom name on a single-component ligand: {chain!r}."
+                        )
+                elif type(position) is not int or position > length:
+                    raise ValueError(
+                        f"Expected a 1-based residue index in 1–{length} for {chain!r}."
+                    )
 
     @property
     def supports_affinity(self) -> bool:
@@ -489,7 +619,7 @@ class Query:
     @classmethod
     def from_dict(cls, data: dict, *, base_dir: str | Path) -> "Query":
         """Parse a query dictionary, resolving structure paths relative to base_dir."""
-        _check_fields(data, {"name", "sequences"}, {"bonds"})
+        _check_fields(data, {"name", "sequences"}, {"bonds", "constraints"})
         # Parse sequence entries, retaining their positions in validation errors.
         if not isinstance(data["sequences"], list):
             raise ValueError("'sequences' must be a list.")
@@ -515,7 +645,12 @@ class Query:
                     "[chain_id, residue_index, atom_name] lists."
                 )
             bonds.append(Bond(atom1=tuple(atoms[0]), atom2=tuple(atoms[1])))
-        return cls(name=data["name"], sequences=sequences, bonds=bonds)
+        return cls(
+            name=data["name"],
+            sequences=sequences,
+            bonds=bonds,
+            constraints=_parse_constraints(data.get("constraints", [])),
+        )
 
     def to_dict(self, *, relative_to: str | Path | None = None) -> dict:
         """Return a query dictionary with absolute paths unless relative_to is set."""
@@ -539,6 +674,30 @@ class Query:
         data = {"name": self.name, "sequences": entries}
         if self.bonds:
             data["bonds"] = [[list(bond.atom1), list(bond.atom2)] for bond in self.bonds]
+        if self.constraints:
+            constraints = []
+            for constraint in self.constraints:
+                if isinstance(constraint, PocketConstraint):
+                    constraints.append(
+                        {
+                            "pocket": {
+                                "binder": constraint.binder,
+                                "contacts": [list(site) for site in constraint.contacts],
+                                "max_distance": constraint.max_distance,
+                            }
+                        }
+                    )
+                else:
+                    constraints.append(
+                        {
+                            "contact": {
+                                "token1": list(constraint.token1),
+                                "token2": list(constraint.token2),
+                                "max_distance": constraint.max_distance,
+                            }
+                        }
+                    )
+            data["constraints"] = constraints
         return data
 
     def save(self, path: str | Path) -> None:

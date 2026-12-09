@@ -16,7 +16,7 @@ import dataclasses
 import logging
 import math
 import pathlib
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Self
 
@@ -52,6 +52,7 @@ from kfold.model.modules.apo_repr_mix import (
     ApoRepresentationMixers,
     ApoReprMixConfig,
 )
+from kfold.model.modules.particle_guidance import ParticleGuidance
 from kfold.model.primitives import LayerNorm, Linear, LinearNoBias
 from kfold.utils.config import resolve_config
 from kfold.utils.runtime import select_kernel_backend
@@ -338,6 +339,9 @@ class KFold(torch.nn.Module):
         return_traj: bool = False,
         *,
         mode: str = "structure",
+        steering: ParticleGuidance | None = None,
+        terminal_correction: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+        | None = None,
     ) -> dict[str, dict[str, torch.Tensor]]:
         """Run KFold structure prediction from a fully prepared input.
 
@@ -388,8 +392,12 @@ class KFold(torch.nn.Module):
                 return_distogram=return_distogram,
                 return_traj=return_traj,
                 predict_affinity=predict_affinity,
+                steering=steering,
+                terminal_correction=terminal_correction,
             )
         elif mode == "affinity_only":
+            if steering is not None or terminal_correction is not None:
+                raise ValueError("Steering requires structure sampling.")
             model_out = self.predict_affinity(
                 f_input,
                 num_recycles,
@@ -420,6 +428,9 @@ class KFold(torch.nn.Module):
         return_distogram: bool = False,
         return_traj: bool = False,
         predict_affinity: bool = False,
+        steering: ParticleGuidance | None = None,
+        terminal_correction: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+        | None = None,
     ) -> dict[str, dict[str, torch.Tensor]]:
         """Predict structures and confidence, optionally with affinity.
 
@@ -456,6 +467,11 @@ class KFold(torch.nn.Module):
             # TODO: Support batched inference.
             raise NotImplementedError(
                 "Batched input with batch_size > 1 is not supported for inference yet."
+            )
+
+        if steering is not None and self.kernel_backend != "torch":
+            raise ValueError(
+                "Pocket and Contact steering require the torch kernel backend."
             )
 
         dict_out: dict[str, dict[str, torch.Tensor]] = {}
@@ -499,6 +515,8 @@ class KFold(torch.nn.Module):
                 num_samples,
                 chunk_size=10,
                 return_traj=return_traj,
+                steering=steering,
+                terminal_correction=terminal_correction,
             )
 
             # Distogram head

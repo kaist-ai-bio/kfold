@@ -237,7 +237,7 @@ class GlobalTransformerBlock(nn.Module):
         a : torch.Tensor
             The output single representation tensor (*, L, c_a)
         """
-        _add = partial(add, inplace=not self.training)
+        _add = partial(add, inplace=not self.training and not torch.is_grad_enabled())
 
         # Line 2
         pair_bias = self.linear_z_to_bias(z)  # [*, L, L, H]
@@ -398,7 +398,7 @@ class CachedGlobalTransformerBlock(nn.Module):
         a : torch.Tensor
             The output single representation tensor (*, L, c_a)
         """
-        _add = partial(add, inplace=not self.training)
+        _add = partial(add, inplace=not self.training and not torch.is_grad_enabled())
 
         # Line 2
         a_update = self.attention(
@@ -578,7 +578,7 @@ class LocalTransformerBlock(nn.Module):
         a_q : torch.Tensor
             The output single representation tensor (*, Lq, c_a)
         """
-        _add = partial(add, inplace=not self.training)
+        _add = partial(add, inplace=not self.training and not torch.is_grad_enabled())
 
         # Line 2
         pair_bias = self.linear_z_to_bias(z)  # [*, Lq, Lk, H]
