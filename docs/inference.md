@@ -309,6 +309,66 @@ This connects atom `NZ` of chain A residue 20 to atom `C08` of chain C residue 1
 The chains, residues, and atom names must exist in the query's prepared structure.
 Self-bonds and duplicate bonds are rejected.
 
+### Pocket and contact constraints
+
+Add an optional top-level `constraints` list to a query to guide complex sampling with Twisted Diffusion Sampling (TDS).
+Put both kinds in the same list to apply them together. Omitting the field uses standard sampling.
+
+```yaml
+constraints:
+  - pocket:
+      binder: B
+      contacts: [[A, 12], [A, 13], [A, 14]]
+      max_distance: 6.0
+  - contact:
+      token1: [A, 13]
+      token2: [B, 5]
+      max_distance: 5.0
+```
+
+| Field | Description |
+| --- | --- |
+| `pocket.binder` | Query chain ID of the partner that should occupy the pocket. |
+| `pocket.contacts` | Non-empty list of pocket sites. Each site should come within the cutoff of a heavy atom on the binder. |
+| `contact.token1`, `contact.token2` | The two sites to bring within the cutoff. The distance is the closest pair of heavy atoms between the sites. |
+| `max_distance` | Upper distance bound in Å, from 4 to 20. Defaults to 6 for a Pocket and 5 for a Contact. |
+| `force` | Optional `true`. Supplying a constraint enables guidance. |
+
+A polymer site is `[chain_id, residue_index]` with 1-based indexing in the query sequence.
+For a single-component ligand, use `[chain_id, atom_name]` with the atom name in the prepared ligand.
+Pocket sites specify a region of the receptor, while Contact specifies a site on each partner.
+
+Start with the [Pocket-only](../examples/steering/pocket.yaml), [Contact-only](../examples/steering/contact.yaml), or [combined](../examples/steering/pocket_contact.yaml) example.
+The sites in these examples illustrate the input format.
+
+```bash
+kfold --input examples/steering/pocket_contact.yaml --out-dir predictions/pocket_contact/ \
+  --kernel torch --num-steps 100 --num-samples 5 --num-recycles 4
+```
+
+Add `--dry-run` to validate the query and report pending jobs before loading models.
+Use `--kernel torch` for TDS, which differentiates through the denoiser with respect to the noisy coordinates.
+Use a new output directory when changing constraints so that completed predictions from the previous run are not reused.
+
+#### Default sampling schedules
+
+The query selects the schedule from the supplied constraint types. The table uses zero-based indices for the standard 100-step run.
+Set `--num-samples` to at least 2 particles per inference seed. Guided sampling requires at least 3 diffusion steps.
+
+| Constraint types | TDS proposal steps | Particle weight observation steps | First SI ODE step | Final coordinate correction |
+| --- | --- | --- | --- | --- |
+| Pocket only | 10–89 | 10–89 | 90 | None |
+| Contact only | 10–72 | 10–74 | 73 | Contact rigid-body correction |
+| Pocket and Contact | 10–72 | 10–89 for both | 73 | Contact rigid-body correction with Pocket preservation |
+
+Pocket uses a particle energy weight of 64 and proposal scale of 1, capped at 4 Gaussian standard deviations.
+Contact uses a weight of 16 and proposal scale of 2, capped at 8 standard deviations.
+With both kinds present, each keeps its own weight and proposal scale. The sampler uses one SI schedule for the complex.
+The terminal Contact correction is attempted when all Contact restraints span the same two covalently independent components.
+It caps motion at 1.5 Å RMS and accepts moves only if the count of intercomponent heavy-atom pairs closer than 2 Å does not increase.
+When both kinds of constraints are supplied, the correction also preserves already satisfied Pocket sites to within 0.1 Å of their cutoffs.
+Predictions are ranked by model confidence.
+
 ## Apo structures
 
 K-Fold uses apo structures as starting structures for proteins.

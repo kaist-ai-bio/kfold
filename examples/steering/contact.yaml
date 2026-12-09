@@ -1,0 +1,10 @@
+name: steering-contact
+sequences:
+- protein:
+    id: [A, B]
+    sequence: SKLVGGFSEWKDPDAYTTKIVKAMESKLFEKLSLPNQPEVSFLRYREQIVSGVNYCMRVKIGSDFYDLHIYVPLGSTGDIKSHLIQLTDLHLASELTHSH
+constraints:
+  - contact:
+      token1: ['A', 13]
+      token2: ['B', 5]
+      max_distance: 5.0
