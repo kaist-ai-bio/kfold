@@ -13,10 +13,32 @@ if TYPE_CHECKING:
     from kfold.data.types.structure import RefStructure
     from kfold.model.modules.particle_guidance import DistanceBound
 
-_TOLERANCE = 0.1  # Å
-_POCKET_ROUNDING_MARGIN = 0.002  # Å
-_SHORT_DISTANCE = 2.0  # Å
-_MAX_RMS_MOVE = 1.5  # Å, measured on the mobile heavy atoms
+
+# Acceptance thresholds (Å) and objective weights.
+_TOLERANCE = 0.1
+_MIN_IMPROVEMENT = 0.01
+_POCKET_ROUNDING_MARGIN = 0.002
+_SHORT_DISTANCE = 2.0
+_MAX_RMS_MOVE = 1.5
+_OVERLAP_DISTANCE = 2.25
+_OVERLAP_WEIGHT = 0.25
+_MOTION_WEIGHT = 0.015
+
+# Initialization and search.
+_NUM_STARTS = 12
+_NUM_STEPS = 75
+_SEED = 20261206
+_RNG_WARMUP_QUATERNIONS = 3  # Preserve the evaluated start sequence.
+_ROTATION_JITTER = 0.12
+_TRANSLATION_JITTER = 0.5
+_ROTATION_LR = 0.035
+_TRANSLATION_LR = 0.22
+
+# Local objective size and limits for batched distance calculations.
+_LOCAL_ATOM_LIMIT = 96
+_SHORT_PAIR_CHUNK = 64
+_POCKET_PAIR_CHUNK = 128
+_POCKET_PAIR_BUDGET = 524_288
 
 
 def make_terminal_correction(
@@ -24,7 +46,7 @@ def make_terminal_correction(
     contact_bounds: Sequence[DistanceBound],
     pocket_bounds: Sequence[DistanceBound],
 ) -> Callable[[Tensor, Tensor], Tensor] | None:
-    """Build a correction for restraints spanning two covalent components."""
+    """Build a correction from heavy-atom restraints spanning two covalent components."""
     if not contact_bounds:
         return None
 
@@ -75,19 +97,6 @@ def make_terminal_correction(
     if not mobile_heavy or not fixed_heavy:
         return None
 
-    pockets = [
-        (
-            sorted(heavy.intersection(bound.left)),
-            sorted(heavy.intersection(bound.right)),
-            bound.max_distance,
-        )
-        for bound in pocket_bounds
-    ]
-    if any(not left or not right for left, right, _ in pockets):
-        raise ValueError(
-            "Pocket correction protection requires heavy atoms on both sides."
-        )
-
     def correction(coords: Tensor, mask: Tensor) -> Tensor:
         with (
             torch.inference_mode(False),
@@ -95,7 +104,7 @@ def make_terminal_correction(
             torch.autocast(coords.device.type, enabled=False),
         ):
             return _correct(
-                coords, mask, mobile, mobile_heavy, fixed_heavy, spans, pockets
+                coords, mask, mobile, mobile_heavy, fixed_heavy, spans, pocket_bounds
             )
 
     return correction
@@ -120,19 +129,17 @@ def _rotation_matrix(quaternion: Tensor) -> Tensor:
 
 
 def _seed_poses(translation: Tensor) -> tuple[Tensor, Tensor]:
-    starts = 12
-    generator = torch.Generator(device=translation.device).manual_seed(20261206)
-    # Keep the local-search draws used by the original bounded endpoint solver.
-    torch.randn(
-        (len(translation), starts - 9, 4), device=translation.device, generator=generator
-    )
-    jitter = torch.randn(
-        (len(translation), starts - 1, 3), device=translation.device, generator=generator
-    )
-    identity = torch.zeros((len(translation), 1, 4), device=translation.device)
+    device = translation.device
+    count = len(translation)
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+    torch.randn((count, _RNG_WARMUP_QUATERNIONS, 4), device=device, generator=generator)
+    jitter = torch.randn((count, _NUM_STARTS - 1, 3), device=device, generator=generator)
+    identity = torch.zeros((count, 1, 4), device=device)
     identity[..., 0] = 1
-    rotations = torch.cat((torch.ones_like(jitter[..., :1]), 0.12 * jitter), dim=-1)
-    shifts = translation + (_MAX_RMS_MOVE / 3) * jitter.roll(1, dims=-1)
+    rotations = torch.cat(
+        (torch.ones_like(jitter[..., :1]), _ROTATION_JITTER * jitter), dim=-1
+    )
+    shifts = translation + _TRANSLATION_JITTER * jitter.roll(1, dims=-1)
     return torch.cat((identity, rotations), dim=1), torch.cat(
         (translation, shifts), dim=1
     )
@@ -144,13 +151,13 @@ def _apply(points: Tensor, rotation: Tensor, shift: Tensor) -> Tensor:
 
 def _short_pairs(mobile: Tensor, fixed: Tensor) -> Tensor:
     counts = torch.zeros(mobile.shape[:2], dtype=torch.long, device=mobile.device)
-    for chunk in mobile.split(64, dim=-2):
+    for chunk in mobile.split(_SHORT_PAIR_CHUNK, dim=-2):
         counts += (torch.cdist(chunk, fixed[:, None]) < _SHORT_DISTANCE).sum((-2, -1))
     return counts
 
 
 def _crop(points: Tensor) -> Tensor:
-    nearest = points.square().sum(-1).argsort(dim=1)[:, :96]
+    nearest = points.square().sum(-1).argsort(dim=1)[:, :_LOCAL_ATOM_LIMIT]
     return points.gather(1, nearest[..., None].expand(-1, -1, 3))
 
 
@@ -161,7 +168,8 @@ def _pocket_violations(
     for left, right, high in pockets:
         site = coords.index_select(-2, right)
         nearest = coords.new_full(coords.shape[:-2], float("inf"))
-        block = max(1, min(128, 524_288 // (len(coords) * len(right))))
+        pair_limit = _POCKET_PAIR_BUDGET // (len(coords) * len(right))
+        block = max(1, min(_POCKET_PAIR_CHUNK, pair_limit))
         for indices in left.split(block):
             binder = coords.index_select(-2, indices)
             distances = torch.cdist(
@@ -172,7 +180,9 @@ def _pocket_violations(
     return torch.stack(values, dim=-1)
 
 
-def _correct(coords, mask, mobile, mobile_heavy, fixed_heavy, spans, pockets) -> Tensor:
+def _correct(
+    coords, mask, mobile, mobile_heavy, fixed_heavy, spans, pocket_bounds
+) -> Tensor:
     original = coords.detach().clone().float().reshape(-1, coords.shape[-2], 3)
     valid = torch.broadcast_to(mask, coords.shape[:-1]).reshape(original.shape[:-1])
 
@@ -221,6 +231,7 @@ def _correct(coords, mask, mobile, mobile_heavy, fixed_heavy, spans, pockets) ->
         return coords
 
     old_mobile = mobile_heavy_coords[:, None] + initial_translation[..., None, :]
+    old_local = mobile_local[:, None] + initial_translation[..., None, :]
     before_short = _short_pairs(old_mobile, fixed_heavy_coords)
     best_quaternion, best_translation = quaternion.clone(), translation.clone()
     best_loss = torch.full_like(quaternion[..., 0], float("inf"))
@@ -230,23 +241,24 @@ def _correct(coords, mask, mobile, mobile_heavy, fixed_heavy, spans, pockets) ->
         translation = translation.detach().requires_grad_(True)
         optimizer = torch.optim.Adam(
             [
-                {"params": [quaternion], "lr": 0.035},
-                {"params": [translation], "lr": 0.22},
+                {"params": [quaternion], "lr": _ROTATION_LR},
+                {"params": [translation], "lr": _TRANSLATION_LR},
             ]
         )
-        for _ in range(75):
+        for _ in range(_NUM_STEPS):
             rotation = _rotation_matrix(quaternion)
             violation = violations(rotation, translation)
             moved_local = _apply(mobile_local, rotation, translation)
             distance = torch.cdist(moved_local, fixed_local[:, None])
-            overlap = (2.25 - distance.amin(-1)).clamp_min(0)
-            motion = moved_local - (
-                mobile_local[:, None] + initial_translation[..., None, :]
-            )
-            mean_square = motion.square().sum(-1).mean(-1)
+            overlap = (_OVERLAP_DISTANCE - distance.amin(-1)).clamp_min(0)
+            mean_square = (moved_local - old_local).square().sum(-1).mean(-1)
             loss = violation.square().mean(-1) + violation.amax(-1).square()
-            loss = loss + 0.25 * overlap.square().sum(-1)
-            loss = loss + 0.015 * mean_square + (mean_square - move_limit).clamp_min(0)
+            loss = loss + _OVERLAP_WEIGHT * overlap.square().sum(-1)
+            loss = (
+                loss
+                + _MOTION_WEIGHT * mean_square
+                + (mean_square - move_limit).clamp_min(0)
+            )
             with torch.no_grad():
                 full_motion = (
                     _apply(mobile_heavy_coords, rotation, translation) - old_mobile
@@ -277,12 +289,13 @@ def _correct(coords, mask, mobile, mobile_heavy, fixed_heavy, spans, pockets) ->
     displacement = (proposed - old_mobile).square().sum(-1).mean(-1)
     usable = needs_move[:, None] & (short <= before_short) & (displacement <= move_limit)
     feasible = usable & (maximum <= _TOLERANCE)
-    improves = usable & (maximum < before[:, None] - 0.01)
+    improves = usable & (maximum < before[:, None] - _MIN_IMPROVEMENT)
     candidates = _apply(ligand[:, moving], rotation, shift) + origin[:, None]
 
-    if pockets:
+    if pocket_bounds:
         pocket_indices = [
-            (indices(left), indices(right), high) for left, right, high in pockets
+            (indices(bound.left), indices(bound.right), bound.max_distance)
+            for bound in pocket_bounds
         ]
         old_pocket = _pocket_violations(original, pocket_indices)
         protected = old_pocket <= _TOLERANCE
@@ -315,7 +328,7 @@ def _correct(coords, mask, mobile, mobile_heavy, fixed_heavy, spans, pockets) ->
     adjusted = torch.where(valid[..., None], adjusted - movement, original).to(
         coords.dtype
     )
-    if pockets:
+    if pocket_bounds:
         after = _pocket_violations(adjusted.float(), pocket_indices)
         rejected = (protected & ~(after <= _TOLERANCE)).any(-1)
         adjusted = torch.where(

@@ -19,7 +19,7 @@ import logging
 import os
 from pathlib import Path
 
-from kfold.inference.query import Query
+from kfold.inference.query import Query, parse_steering
 
 logger = logging.getLogger("cli")
 
@@ -108,6 +108,18 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default=100,
         help="Number of diffusion steps (default: 100).",
     )
+    steering = parser.add_argument_group("Constraint guidance")
+    for kind in ("pocket", "contact"):
+        for field, description in (
+            ("weight", "energy weight"),
+            ("gain", "proposal scale"),
+            ("cap", "proposal cap in standard deviation units"),
+        ):
+            steering.add_argument(
+                f"--{kind}-{field}",
+                type=float,
+                help=f"{kind.title()} {description}. Overrides the query setting.",
+            )
     # Model selection, devices, components, and cache.
     parser.add_argument(
         "--model-path",
@@ -266,24 +278,23 @@ def _load_queries(args: argparse.Namespace) -> list[Query]:
     if not paths:
         raise ValueError(f"No JSON/YAML query files found in {args.input}.")
 
+    # Explicit CLI steering settings override each query's own settings.
+    steering_overrides = {}
+    for kind in ("pocket", "contact"):
+        overrides = {
+            name: value
+            for name in ("weight", "gain", "cap")
+            if (value := getattr(args, f"{kind}_{name}", None)) is not None
+        }
+        if overrides:
+            steering_overrides[kind] = overrides
+
     # Load queries and reject names that would share an output directory.
     queries = [Query.load(path) for path in paths]
-    if any(query.constraints for query in queries):
-        if args.stage == "affinity":
-            raise ValueError(
-                "Pocket and Contact constraints require a structure prediction stage."
-            )
-        if args.stage in ("all", "complex"):
-            if args.kernel_backend != "torch":
-                raise ValueError(
-                    "Specify --kernel torch when predicting structures with constraints."
-                )
-            if args.num_samples < 2 or args.num_steps < 3:
-                raise ValueError(
-                    "Constraints require --num-samples >= 2 and --num-steps >= 3."
-                )
     names = set()
     for query in queries:
+        if steering_overrides:
+            query.steering = parse_steering(steering_overrides, defaults=query.steering)
         if query.name in names:
             raise ValueError(f"Duplicate query name: {query.name!r}.")
         names.add(query.name)
@@ -349,6 +360,9 @@ def run(args: argparse.Namespace) -> None:
             "Set OMP_NUM_THREADS=1 to avoid this slowdown."
         )
 
+    # Populate the shared cache before any GPU worker loads a model.
+    _download_models(args.model_path, args.cache_dir)
+
     input_path = args.input.resolve()
     output_path = args.out_dir.resolve()
     if not input_path.exists():
@@ -358,14 +372,12 @@ def run(args: argparse.Namespace) -> None:
     logger.info("Input path: %s", input_path)
     logger.info("Output path: %s", output_path)
 
-    queries = _load_queries(args)
-
-    # Populate the shared cache before any GPU worker loads a model.
-    _download_models(args.model_path, args.cache_dir)
-
     # Resolve the kernel backend, preferring Triton when unspecified.
     args.kernel_backend = select_kernel_backend(args.kernel_backend)
     logger.info("Kernel backend: %s.", args.kernel_backend)
+
+    # Load queries
+    queries = _load_queries(args)
 
     # Disable Hugging Face progress bars to avoid cluttering the output.
     disable_progress_bars()

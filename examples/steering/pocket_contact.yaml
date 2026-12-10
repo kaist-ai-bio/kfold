@@ -1,14 +1,16 @@
 name: steering-pocket-contact
 sequences:
 - protein:
-    id: [A, B]
+    id: [A, B, C, D]
     sequence: SKLVGGFSEWKDPDAYTTKIVKAMESKLFEKLSLPNQPEVSFLRYREQIVSGVNYCMRVKIGSDFYDLHIYVPLGSTGDIKSHLIQLTDLHLASELTHSH
 constraints:
   - pocket:
       binder: B
-      contacts: [['A', 12], ['A', 13], ['A', 14]]
-      max_distance: 6.0
-  - contact:
-      token1: ['A', 13]
-      token2: ['B', 5]
-      max_distance: 5.0
+      sites: [[A, 12], [A, 13], [A, 14]]  # max_distance defaults to 6.0 Å.
+  - pocket:
+      binder: D
+      sites: [[C, 15], [C, 16]]
+      max_distance: 8.0
+  - contacts:
+      - [[A, 13], [B, 5], 5.0]
+      - [[A, 14], [B, 6]]  # Defaults to 5.0 Å.

@@ -4,10 +4,15 @@
 """Distance restraints and particle weights for TDS-guided ECSI inference."""
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
 from torch import Tensor
+
+from kfold.steering_config import DEFAULT_STEERING, GuidanceParameters, SteeringConfig
+
+_DISTANCE_SCALE = 4.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +83,8 @@ class ParticleGuidance:
 
     pocket_bounds: tuple[DistanceBound, ...] = ()
     contact_bounds: tuple[DistanceBound, ...] = ()
+    terminal_correction: Callable[[Tensor, Tensor], Tensor] | None = None
+    config: SteeringConfig = DEFAULT_STEERING
 
     def __post_init__(self) -> None:
         if not self.pocket_bounds and not self.contact_bounds:
@@ -87,22 +94,19 @@ class ParticleGuidance:
     def pocket_only(self) -> bool:
         return not self.contact_bounds
 
-    def first_ode_step(self, num_steps: int) -> int:
-        percent = 90 if self.pocket_only else 73
-        return (percent * num_steps + 99) // 100
-
     def observes_weights(self, progress: float) -> bool:
         end = 0.90 if self.pocket_bounds else 0.75
         return 0.10 <= progress <= end
 
     def _pocket_log_reward(self, coords: Tensor) -> Tensor:
-        return -64.0 * (
-            _distance_energy(coords, self.pocket_bounds, pocket=True) / 4.0**2
+        return -self.config.pocket.weight * (
+            _distance_energy(coords, self.pocket_bounds, pocket=True) / _DISTANCE_SCALE**2
         )
 
     def _contact_log_reward(self, coords: Tensor) -> Tensor:
-        return -16.0 * (
-            _distance_energy(coords, self.contact_bounds, pocket=False) / 4.0**2
+        return -self.config.contact.weight * (
+            _distance_energy(coords, self.contact_bounds, pocket=False)
+            / _DISTANCE_SCALE**2
         )
 
     def log_reward(self, coords: Tensor) -> Tensor:
@@ -136,11 +140,11 @@ def select_particles(value: Tensor, parents: Tensor) -> Tensor:
 
 
 def _bounded_shift(
-    score: Tensor, std: float, mask: Tensor, gain: float, cap: float
+    score: Tensor, std: float, mask: Tensor, settings: GuidanceParameters
 ) -> Tensor:
-    shift = (std * gain * score.float()).masked_fill(~mask[..., None], 0.0)
+    shift = (std * settings.gain * score.float()).masked_fill(~mask[..., None], 0.0)
     norm = torch.linalg.vector_norm(shift, dim=(-2, -1), keepdim=True)
-    factor = cap / norm.clamp_min(torch.finfo(shift.dtype).tiny)
+    factor = settings.cap / norm.clamp_min(torch.finfo(shift.dtype).tiny)
     return shift * factor.clamp(max=1)
 
 
@@ -149,11 +153,14 @@ class ParticleWeights:
 
     def __init__(self, guidance: ParticleGuidance, coords: Tensor):
         self.guidance = guidance
+        self.can_resample = coords.shape[1] > 1
         self.log_weights = coords.new_zeros(coords.shape[:2], dtype=torch.float32)
         self.previous_reward = torch.zeros_like(self.log_weights)
         self.proposal_steps = 0
 
     def observe(self, coords: Tensor) -> None:
+        if not self.can_resample:
+            return
         reward = self.guidance.log_reward(coords)
         self.log_weights += reward - self.previous_reward
         self.previous_reward = reward
@@ -163,26 +170,28 @@ class ParticleWeights:
     ) -> Tensor:
         if std <= 0:
             return noise
+        settings = self.guidance.config
         if self.guidance.pocket_only:
-            shift = _bounded_shift(scores[..., 0], std, mask, gain=1.0, cap=4.0)
+            shift = _bounded_shift(scores[..., 0], std, mask, settings.pocket)
         else:
-            shift = _bounded_shift(scores[..., 0], std, mask, gain=2.0, cap=8.0)
+            shift = _bounded_shift(scores[..., 0], std, mask, settings.contact)
             if self.guidance.pocket_bounds:
-                shift = shift + _bounded_shift(
-                    scores[..., 1], std, mask, gain=1.0, cap=4.0
-                )
+                shift = shift + _bounded_shift(scores[..., 1], std, mask, settings.pocket)
         shift = shift.to(noise.dtype)
 
-        # The actual summed shift defines one Gaussian proposal. Evaluate log K/Q
-        # on that shift after each term's cap, including joint cross terms.
-        actual_shift = shift.float()
-        self.log_weights -= (actual_shift * (noise.float() + 0.5 * actual_shift)).sum(
-            (-2, -1)
-        )
+        if self.can_resample:
+            # The summed shift defines one Gaussian proposal, including
+            # cross terms between Pocket and Contact.
+            actual_shift = shift.float()
+            self.log_weights -= (actual_shift * (noise.float() + 0.5 * actual_shift)).sum(
+                (-2, -1)
+            )
         self.proposal_steps += 1
         return noise + shift
 
     def resample(self) -> Tensor | None:
+        if not self.can_resample:
+            return None
         if not torch.isfinite(self.log_weights).all():
             raise FloatingPointError("Nonfinite particle weights in ECSI steering.")
         rows = self.log_weights.amax(dim=-1) != self.log_weights.amin(dim=-1)

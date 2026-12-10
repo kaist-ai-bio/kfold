@@ -4,7 +4,6 @@ sequences:
     id: [A, B]
     sequence: SKLVGGFSEWKDPDAYTTKIVKAMESKLFEKLSLPNQPEVSFLRYREQIVSGVNYCMRVKIGSDFYDLHIYVPLGSTGDIKSHLIQLTDLHLASELTHSH
 constraints:
-  - contact:
-      token1: ['A', 13]
-      token2: ['B', 5]
-      max_distance: 5.0
+  - contacts:
+      - [[A, 13], [B, 5], 5.0]
+      - [[A, 14], [B, 6]]  # Defaults to 5.0 Å.

@@ -26,6 +26,7 @@ import yaml
 from rdkit import Chem
 
 import kfold.constants as C
+from kfold.steering_config import DEFAULT_STEERING, SteeringConfig
 
 RESIDUE_CODES = {
     C.ChainType.PROTEIN: C.residue.PROTEIN_ONE_TO_THREE,
@@ -374,19 +375,19 @@ def _validate_distance(distance: float) -> None:
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class PocketConstraint:
     binder: str
-    contacts: tuple[TokenSelector, ...]
+    sites: tuple[TokenSelector, ...]
     max_distance: float = 6.0
 
     def __post_init__(self) -> None:
         _validate_ids([self.binder])
         _validate_distance(self.max_distance)
-        if not isinstance(self.contacts, tuple) or not self.contacts:
-            raise ValueError("A pocket requires at least one contact site.")
-        for site in self.contacts:
+        if not isinstance(self.sites, tuple) or not self.sites:
+            raise ValueError("A pocket requires at least one site.")
+        for site in self.sites:
             _validate_selector(site)
             if site[0] == self.binder:
                 raise ValueError(
-                    "A Pocket contact must be on a chain other than its binder."
+                    "A pocket site must be on a chain other than its binder."
                 )
 
 
@@ -407,7 +408,8 @@ class ContactConstraint:
 Constraint = PocketConstraint | ContactConstraint
 
 
-def _parse_constraints(data: list) -> list[Constraint]:
+def parse_constraints(data: object) -> list[Constraint]:
+    """Parse serialized query restraints into a canonical representation."""
     if not isinstance(data, list):
         raise ValueError("'constraints' must be a list.")
 
@@ -421,33 +423,53 @@ def _parse_constraints(data: list) -> list[Constraint]:
     constraints = []
     for index, entry in enumerate(data):
         try:
-            _check_fields(entry, set(), {"pocket", "contact"})
+            _check_fields(entry, set(), {"pocket", "contacts"})
             if len(entry) != 1:
-                raise ValueError("Each constraint must contain one pocket or contact.")
-            if "pocket" in entry:
-                fields = entry["pocket"]
-                _check_fields(fields, {"binder", "contacts"}, {"max_distance", "force"})
-                if not isinstance(fields["contacts"], list):
-                    raise ValueError("Pocket contacts must be a list of tokens.")
-                constraint = PocketConstraint(
-                    binder=fields["binder"],
-                    contacts=tuple(selector(site) for site in fields["contacts"]),
-                    max_distance=fields.get("max_distance", 6.0),
-                )
+                raise ValueError("Each constraint must contain 'pocket' or 'contacts'.")
+            kind, fields = next(iter(entry.items()))
+            if kind == "pocket":
+                _check_fields(fields, {"binder", "sites"}, {"max_distance", "force"})
+                sites = fields["sites"]
+                if not isinstance(sites, list):
+                    raise ValueError("'pocket.sites' must be a list of tokens.")
+                values = {**fields, "sites": tuple(selector(site) for site in sites)}
+                if values.pop("force", True) is not True:
+                    raise ValueError(
+                        "Use force: true or omit force to apply a constraint."
+                    )
+                constraints.append(PocketConstraint(**values))
             else:
-                fields = entry["contact"]
-                _check_fields(fields, {"token1", "token2"}, {"max_distance", "force"})
-                constraint = ContactConstraint(
-                    token1=selector(fields["token1"]),
-                    token2=selector(fields["token2"]),
-                    max_distance=fields.get("max_distance", 5.0),
-                )
-            if fields.get("force", True) is not True:
-                raise ValueError("Use force: true or omit force to apply a constraint.")
-            constraints.append(constraint)
+                if not isinstance(fields, list):
+                    raise ValueError("'contacts' must be a list of site pairs.")
+                for pair_index, pair in enumerate(fields):
+                    if not isinstance(pair, list) or len(pair) not in (2, 3):
+                        raise ValueError(
+                            f"contacts[{pair_index}] requires two sites "
+                            "and an optional distance."
+                        )
+                    left, right, *distance = pair
+                    values = {"token1": selector(left), "token2": selector(right)}
+                    if distance:
+                        values["max_distance"] = distance[0]
+                    constraints.append(ContactConstraint(**values))
         except ValueError as error:
             raise ValueError(f"constraints[{index}]: {error}") from error
     return constraints
+
+
+def parse_steering(
+    data: dict, *, defaults: SteeringConfig = DEFAULT_STEERING
+) -> SteeringConfig:
+    """Apply supplied steering settings over the defaults for each restraint type."""
+    _check_fields(data, set(), {"pocket", "contact"})
+    settings = {}
+    for kind, values in data.items():
+        try:
+            _check_fields(values, set(), {"weight", "gain", "cap"})
+            settings[kind] = dataclasses.replace(getattr(defaults, kind), **values)
+        except ValueError as error:
+            raise ValueError(f"steering.{kind}: {error}") from error
+    return dataclasses.replace(defaults, **settings)
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -456,6 +478,7 @@ class Query:
     sequences: list[Sequence]
     bonds: list[Bond] = dataclasses.field(default_factory=list)
     constraints: list[Constraint] = dataclasses.field(default_factory=list)
+    steering: SteeringConfig = DEFAULT_STEERING
 
     def validate_ccd_codes(self, valid_codes: Set[str]) -> None:
         """Check that explicit ligand and modification codes exist in the CCD.
@@ -543,11 +566,13 @@ class Query:
 
         if not isinstance(self.constraints, list):
             raise ValueError("'constraints' must be a list.")
+        if not isinstance(self.steering, SteeringConfig):
+            raise ValueError("'steering' must be a SteeringConfig.")
         for constraint in self.constraints:
             if isinstance(constraint, PocketConstraint):
                 if constraint.binder not in chain_lengths:
                     raise ValueError(f"Unknown Pocket binder {constraint.binder!r}.")
-                selectors = constraint.contacts
+                selectors = constraint.sites
             elif isinstance(constraint, ContactConstraint):
                 selectors = (constraint.token1, constraint.token2)
             else:
@@ -619,7 +644,7 @@ class Query:
     @classmethod
     def from_dict(cls, data: dict, *, base_dir: str | Path) -> "Query":
         """Parse a query dictionary, resolving structure paths relative to base_dir."""
-        _check_fields(data, {"name", "sequences"}, {"bonds", "constraints"})
+        _check_fields(data, {"name", "sequences"}, {"bonds", "constraints", "steering"})
         # Parse sequence entries, retaining their positions in validation errors.
         if not isinstance(data["sequences"], list):
             raise ValueError("'sequences' must be a list.")
@@ -649,7 +674,8 @@ class Query:
             name=data["name"],
             sequences=sequences,
             bonds=bonds,
-            constraints=_parse_constraints(data.get("constraints", [])),
+            constraints=parse_constraints(data.get("constraints", [])),
+            steering=parse_steering(data.get("steering", {})),
         )
 
     def to_dict(self, *, relative_to: str | Path | None = None) -> dict:
@@ -682,22 +708,24 @@ class Query:
                         {
                             "pocket": {
                                 "binder": constraint.binder,
-                                "contacts": [list(site) for site in constraint.contacts],
+                                "sites": [list(site) for site in constraint.sites],
                                 "max_distance": constraint.max_distance,
                             }
                         }
                     )
                 else:
-                    constraints.append(
-                        {
-                            "contact": {
-                                "token1": list(constraint.token1),
-                                "token2": list(constraint.token2),
-                                "max_distance": constraint.max_distance,
-                            }
-                        }
+                    if not constraints or "contacts" not in constraints[-1]:
+                        constraints.append({"contacts": []})
+                    constraints[-1]["contacts"].append(
+                        [
+                            list(constraint.token1),
+                            list(constraint.token2),
+                            constraint.max_distance,
+                        ]
                     )
             data["constraints"] = constraints
+        if self.steering != DEFAULT_STEERING:
+            data["steering"] = dataclasses.asdict(self.steering)
         return data
 
     def save(self, path: str | Path) -> None:

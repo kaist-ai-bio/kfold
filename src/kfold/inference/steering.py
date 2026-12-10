@@ -18,6 +18,7 @@ import torch
 
 from kfold.inference.data_pipeline import InferenceInput
 from kfold.inference.query import ContactConstraint, TokenSelector
+from kfold.inference.steering_terminal import make_terminal_correction
 from kfold.model.modules.particle_guidance import DistanceBound, ParticleGuidance
 
 
@@ -87,9 +88,14 @@ def bind_steering(item: InferenceInput) -> ParticleGuidance:
             )
             if not binder:
                 raise ValueError(f"No heavy atoms on binder {constraint.binder!r}.")
-            for site in dict.fromkeys(token_atoms(site) for site in constraint.contacts):
+            for site in dict.fromkeys(token_atoms(site) for site in constraint.sites):
                 pocket_bounds.append(DistanceBound(binder, site, constraint.max_distance))
 
     return ParticleGuidance(
-        pocket_bounds=tuple(pocket_bounds), contact_bounds=tuple(contact_bounds)
+        pocket_bounds=tuple(pocket_bounds),
+        contact_bounds=tuple(contact_bounds),
+        config=item.query.steering,
+        terminal_correction=make_terminal_correction(
+            struct, contact_bounds, pocket_bounds
+        ),
     )
