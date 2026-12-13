@@ -1,0 +1,39 @@
+name: steering-inference-settings
+sequences:
+- protein:
+    id: [A, B, C, D]
+    sequence: SKLVGGFSEWKDPDAYTTKIVKAMESKLFEKLSLPNQPEVSFLRYREQIVSGVNYCMRVKIGSDFYDLHIYVPLGSTGDIKSHLIQLTDLHLASELTHSH
+constraints:
+  - pocket:
+      binder: B
+      sites: [[A, 12], [A, 13], [A, 14]]  # max_distance defaults to 6.0 Å.
+  - pocket:
+      binder: D
+      sites: [[C, 15], [C, 16]]
+      max_distance: 8.0
+  - contacts:
+      - [[A, 13], [B, 5], 5.0]
+      - [[A, 14], [B, 6]]  # Defaults to 5.0 Å.
+
+# All steering settings. Only use_potentials differs from the defaults.
+steering:
+  pocket:
+    weight: 64.0
+    gain: 1.0
+    cap: 4.0
+  contact:
+    weight: 16.0
+    gain: 2.0
+    cap: 8.0
+
+  # Interchain van der Waals overlap (FKS).
+  use_potentials: true
+  physical_weight: 0.08
+  physical_start: 0.40  # Fraction of sampling steps completed.
+
+  guidance_start: 0.10  # Pocket and Contact (TDS).
+  resampling_interval: 3  # Shared by TDS and FKS.
+
+  # These limits leave the number of output samples unchanged.
+  tds_gradient_batch_size: 1
+  max_parallel_samples: 10

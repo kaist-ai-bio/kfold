@@ -12,18 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Bind query restraints to the validated sampler atom order."""
+"""Bind steering terms to the validated sampler atom order."""
 
 import torch
 
 from kfold.inference.data_pipeline import InferenceInput
 from kfold.inference.query import ContactConstraint, TokenSelector
 from kfold.inference.steering_terminal import make_terminal_correction
+from kfold.inference.steering_vdw import make_vdw_overlap
 from kfold.model.modules.particle_guidance import DistanceBound, ParticleGuidance
 
 
 def bind_steering(item: InferenceInput) -> ParticleGuidance:
-    """Resolve tokens to nonpadding heavy-atom index groups."""
+    """Resolve restraints and physical terms against the reference atom order."""
     struct, features = item.ref_struct, item.f_input
     atom_mask = features.atom.pad_mask.cpu()
     if atom_mask.ndim != 1 or not torch.equal(
@@ -95,6 +96,9 @@ def bind_steering(item: InferenceInput) -> ParticleGuidance:
         pocket_bounds=tuple(pocket_bounds),
         contact_bounds=tuple(contact_bounds),
         config=item.query.steering,
+        physical_energy=(
+            make_vdw_overlap(struct) if item.query.steering.physical_enabled else None
+        ),
         terminal_correction=make_terminal_correction(
             struct, contact_bounds, pocket_bounds
         ),

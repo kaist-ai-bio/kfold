@@ -38,6 +38,7 @@ from kfold.inference.query import (
 )
 from kfold.inference.runner import KFoldRunner
 from kfold.model import KFold
+from kfold.steering_config import DEFAULT_STEERING
 
 logger = logging.getLogger("complex")
 
@@ -70,20 +71,28 @@ def _completed_complex_matches(query: Query, job_dir: Path) -> bool:
             f"Constraints differ from the completed complex prediction in {job_dir}. "
             "Use --stage complex --overwrite to rerun with the prepared apos."
         )
+    saved = previous.get("steering", {})
+    # Older results used a positive weight as the enable switch.
+    if "physical_weight" in saved and "use_potentials" not in saved:
+        saved = {**saved, "use_potentials": bool(saved["physical_weight"])}
+    previous_steering = parse_steering(saved)
+    current = query.steering
+    relevant = {"max_parallel_samples", "physical_enabled"}
+    if current.physical_enabled:
+        relevant.update(("physical_weight", "physical_start"))
+    if current.physical_enabled or query.constraints:
+        relevant.add("resampling_interval")
     if query.constraints:
-        previous_steering = parse_steering(previous.get("steering", {}))
-        if any(
-            (
-                previous_steering.contact != query.steering.contact
-                if isinstance(constraint, ContactConstraint)
-                else previous_steering.pocket != query.steering.pocket
+        relevant.update(("guidance_start", "tds_gradient_batch_size"))
+        for constraint in query.constraints:
+            relevant.add(
+                "contact" if isinstance(constraint, ContactConstraint) else "pocket"
             )
-            for constraint in query.constraints
-        ):
-            raise ValueError(
-                f"Steering settings differ from the completed prediction in {job_dir}. "
-                "Use --stage complex --overwrite to rerun with the prepared apos."
-            )
+    if any(getattr(previous_steering, k) != getattr(current, k) for k in relevant):
+        raise ValueError(
+            f"Steering settings differ from the completed prediction in {job_dir}. "
+            "Use --stage complex --overwrite to rerun with the prepared apos."
+        )
     return True
 
 
@@ -207,7 +216,7 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
             "kernel_backend": args.kernel_backend,
             "constraints": query.to_dict().get("constraints", []),
         }
-        if query.constraints:
+        if query.constraints or query.steering != DEFAULT_STEERING:
             settings["steering"] = asdict(query.steering)
         if args.share_apo_seeds is not None:
             settings["share_apo_seeds"] = args.share_apo_seeds

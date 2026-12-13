@@ -460,10 +460,13 @@ def parse_constraints(data: object) -> list[Constraint]:
 def parse_steering(
     data: dict, *, defaults: SteeringConfig = DEFAULT_STEERING
 ) -> SteeringConfig:
-    """Apply supplied steering settings over the defaults for each restraint type."""
-    _check_fields(data, set(), {"pocket", "contact"})
+    """Apply supplied steering settings over the defaults."""
+    _check_fields(data, set(), {f.name for f in dataclasses.fields(SteeringConfig)})
     settings = {}
     for kind, values in data.items():
+        if kind not in ("pocket", "contact"):
+            settings[kind] = values
+            continue
         try:
             _check_fields(values, set(), {"weight", "gain", "cap"})
             settings[kind] = dataclasses.replace(getattr(defaults, kind), **values)

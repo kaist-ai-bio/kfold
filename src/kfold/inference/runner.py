@@ -50,6 +50,7 @@ from kfold.inference.query import (
 )
 from kfold.inference.steering import bind_steering
 from kfold.model import KFold
+from kfold.steering_config import DEFAULT_STEERING
 from kfold.utils import confidence_metrics
 
 ASSETS_REPO_ID = "kaist-ai-bio/kfold-assets"
@@ -592,7 +593,8 @@ class KFoldRunner:
             logger.warning("%s: disabling affinity because %s.", query.name, reason)
             compute_affinity = False
 
-        steering = bind_steering(item) if query.constraints else None
+        steering_enabled = bool(query.constraints) or query.steering.physical_enabled
+        steering = bind_steering(item) if steering_enabled else None
 
         # Transfer features to the model device, retaining unpadded output sizes.
         f_input = f_input.to(self.device)
@@ -617,6 +619,7 @@ class KFoldRunner:
                 return_distogram=return_distogram,
                 return_traj=return_trajectory,
                 steering=steering,
+                max_parallel_samples=query.steering.max_parallel_samples,
             )
 
         # Remove coordinate padding and transfer predictions to CPU arrays.
@@ -690,6 +693,6 @@ class KFoldRunner:
             trajectory=trajectory,
             affinity=affinity,
         )
-        if query.constraints:
+        if query.constraints or query.steering != DEFAULT_STEERING:
             result.settings["steering"] = asdict(query.steering)
         return result

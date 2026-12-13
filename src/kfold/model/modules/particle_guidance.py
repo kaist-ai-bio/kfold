@@ -85,18 +85,33 @@ class ParticleGuidance:
     contact_bounds: tuple[DistanceBound, ...] = ()
     terminal_correction: Callable[[Tensor, Tensor], Tensor] | None = None
     config: SteeringConfig = DEFAULT_STEERING
+    physical_energy: Callable[[Tensor], Tensor] | None = None
 
     def __post_init__(self) -> None:
-        if not self.pocket_bounds and not self.contact_bounds:
-            raise ValueError("TDS requires at least one distance restraint.")
+        if self.config.physical_enabled != (self.physical_energy is not None):
+            raise ValueError("Physical steering settings and energy must agree.")
+        if not self.has_restraints and self.physical_energy is None:
+            raise ValueError(
+                "Particle steering requires a distance restraint or a physical term."
+            )
+
+    @property
+    def has_restraints(self) -> bool:
+        return bool(self.pocket_bounds or self.contact_bounds)
 
     @property
     def pocket_only(self) -> bool:
-        return not self.contact_bounds
+        return bool(self.pocket_bounds) and not self.contact_bounds
 
     def observes_weights(self, progress: float) -> bool:
-        end = 0.90 if self.pocket_bounds else 0.75
-        return 0.10 <= progress <= end
+        end = 0.75 if self.contact_bounds and not self.pocket_bounds else 0.90
+        return progress <= end and (
+            (self.has_restraints and progress >= self.config.guidance_start)
+            or (
+                self.physical_energy is not None
+                and progress >= self.config.physical_start
+            )
+        )
 
     def _pocket_log_reward(self, coords: Tensor) -> Tensor:
         return -self.config.pocket.weight * (
@@ -109,12 +124,16 @@ class ParticleGuidance:
             / _DISTANCE_SCALE**2
         )
 
-    def log_reward(self, coords: Tensor) -> Tensor:
-        if self.pocket_only:
-            return self._pocket_log_reward(coords)
-        if not self.pocket_bounds:
-            return self._contact_log_reward(coords)
-        return self._contact_log_reward(coords) + self._pocket_log_reward(coords)
+    def log_reward(self, coords: Tensor, *, progress: float = 1.0) -> Tensor:
+        reward = coords.new_zeros(coords.shape[:-2], dtype=torch.float32)
+        if progress >= self.config.guidance_start:
+            if self.contact_bounds:
+                reward = self._contact_log_reward(coords)
+            if self.pocket_bounds:
+                reward = reward + self._pocket_log_reward(coords)
+        if self.physical_energy is not None and progress >= self.config.physical_start:
+            reward = reward - self.config.physical_weight * self.physical_energy(coords)
+        return reward
 
     def proposal_scores(self, prediction: Tensor, noisy: Tensor) -> tuple[Tensor, ...]:
         if self.pocket_only:
@@ -158,10 +177,10 @@ class ParticleWeights:
         self.previous_reward = torch.zeros_like(self.log_weights)
         self.proposal_steps = 0
 
-    def observe(self, coords: Tensor) -> None:
+    def observe(self, coords: Tensor, *, progress: float = 1.0) -> None:
         if not self.can_resample:
             return
-        reward = self.guidance.log_reward(coords)
+        reward = self.guidance.log_reward(coords, progress=progress)
         self.log_weights += reward - self.previous_reward
         self.previous_reward = reward
 

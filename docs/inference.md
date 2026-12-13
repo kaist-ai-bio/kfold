@@ -353,7 +353,7 @@ Add `--dry-run` to validate the query and report pending jobs before loading mod
 #### Tuning guidance strength
 
 A CLI flag overrides its corresponding field for every input in that invocation.
-Omitted settings use the defaults below. Each setting applies when its constraint type is present.
+Omitted settings use the defaults below. Pocket and Contact settings apply when their constraints are present.
 
 | Input field | CLI flag | Default | Effect |
 | --- | --- | --- | --- |
@@ -363,8 +363,41 @@ Omitted settings use the defaults below. Each setting applies when its constrain
 | `steering.contact.weight` | `--contact-weight` | `16.0` | Scales the proposal gradient and particle reward. |
 | `steering.contact.gain` | `--contact-gain` | `2.0` | Scales the proposal shift before clipping. We recommnet to increase this first for stronger proposals at fixed distance bounds and β. |
 | `steering.contact.cap` | `--contact-cap` | `8.0` (8σ) | Caps each particle's shift L2 norm at `cap × σ` (σ is the SDE noise standard deviation). Test a higher cap if shifts often reach it. |
+| `steering.use_potentials` | `--use-potentials` / `--no-use-potentials` | `false` | Enable physical Feynman–Kac steering (FKS) during resampling. |
+| `steering.physical_weight` | `--physical-weight` | `0.08` | Scale the interchain overlap penalty when enabled. |
+| `steering.physical_start` | `--physical-start` | `0.40` | Fraction of the sampling schedule at which FKS starts. |
+| `steering.guidance_start` | `--guidance-start` | `0.10` | Start fraction for Pocket and Contact rewards and TDS proposals. |
+| `steering.resampling_interval` | `--resampling-interval` | `3` | Attempt shared resampling at multiples of this step interval during observation. |
+| `steering.tds_gradient_batch_size` | `--tds-gradient-batch-size` | `1` | Process this many samples together for TDS gradients, up to the parallel limit. |
+| `steering.max_parallel_samples` | `--max-parallel-samples` | `10` | Limit samples per diffusion forward pass, including ordinary inference. |
 
-All six settings take finite, non-negative numbers.
+Start fractions range from 0 to 1. Weights, gains and caps must be finite and non-negative.
+The interval and batch limits must be positive integers. Use smaller batches to reduce memory use.
+The number of outputs is set by `--num-samples`.
+
+#### Physical FKS
+
+Use the [physical-only example](../examples/steering/physical_fks.yaml) without constraints or the
+[full steering example](../examples/steering/inference_settings.yaml) with Pocket and Contact.
+
+```bash
+kfold --input examples/steering/physical_fks.yaml --out-dir predictions/physical/ --num-samples 5
+kfold --input examples/steering/contact.yaml --out-dir predictions/contact_vdw/ --use-potentials
+```
+
+Enable FKS with `--use-potentials` or `steering.use_potentials: true`.
+Setting the weight alone leaves the switch unchanged. A zero weight removes the penalty.
+Use `--no-use-potentials` to disable FKS for an input that enables it.
+Resampling requires at least two samples.
+
+FKS subtracts weighted overlap from the log reward, sharing one resampling step with any restraints.
+The TDS proposal gradients only use restraints. Both start fractions are independent.
+Intermediate observations end at 75% for Contact alone and 90% otherwise.
+Enabled rewards are evaluated once more at the endpoint before any Contact correction,
+even if their start fraction falls after the observation window.
+
+Overlap is the sum of `max(0, 0.775 × (r₁ + r₂) − distance)` over interchain heavy-atom pairs using RDKit van der Waals radii in Å.
+Single-atom chains and chain pairs with an explicit covalent connection are excluded.
 
 #### Default sampling schedules
 

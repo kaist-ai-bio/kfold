@@ -24,6 +24,16 @@ from kfold.inference.query import Query, parse_steering
 logger = logging.getLogger("cli")
 
 
+_STEERING_OPTIONS = (
+    ("physical-weight", float, "VDW penalty weight (default: 0.08)."),
+    ("physical-start", float, "VDW start fraction (default: 0.40)."),
+    ("guidance-start", float, "Pocket and Contact start fraction (default: 0.10)."),
+    ("resampling-interval", int, "Steps between resampling attempts (default: 3)."),
+    ("tds-gradient-batch-size", int, "Samples per TDS gradient batch (default: 1)."),
+    ("max-parallel-samples", int, "Diffusion batch limit (default: 10)."),
+)
+
+
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     # Stage selection, query paths, and generation seeds.
     parser.add_argument(
@@ -108,7 +118,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default=100,
         help="Number of diffusion steps (default: 100).",
     )
-    steering = parser.add_argument_group("Constraint guidance")
+    steering = parser.add_argument_group("Inference steering")
+    steering.add_argument(
+        "--use-potentials",
+        action=argparse.BooleanOptionalAction,
+        help="Enable interchain VDW reweighting (default: off).",
+    )
+    for flag, dtype, description in _STEERING_OPTIONS:
+        steering.add_argument(f"--{flag}", type=dtype, help=description)
     for kind in ("pocket", "contact"):
         for field, description in (
             ("weight", "energy weight"),
@@ -279,7 +296,14 @@ def _load_queries(args: argparse.Namespace) -> list[Query]:
         raise ValueError(f"No JSON/YAML query files found in {args.input}.")
 
     # Explicit CLI steering settings override each query's own settings.
-    steering_overrides = {}
+    steering_keys = ["use_potentials"] + [
+        flag.replace("-", "_") for flag, _, _ in _STEERING_OPTIONS
+    ]
+    steering_overrides = {
+        key: value
+        for key in steering_keys
+        if (value := getattr(args, key, None)) is not None
+    }
     for kind in ("pocket", "contact"):
         overrides = {
             name: value

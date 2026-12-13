@@ -521,6 +521,8 @@ class KFoldECSI:
         mask = f_input.atom.pad_mask[..., None, :]  # (B, 1, Natom)
         particles = ParticleWeights(steering, x_t) if steering is not None else None
         stochastic = self.eta > 0
+        has_restraints = steering is not None and steering.has_restraints
+        guidance_start = steering.config.guidance_start if steering is not None else 0.0
         short_schedule = num_steps < 3
         sde_end_time = self.sde_end_time
         if (
@@ -539,7 +541,7 @@ class KFoldECSI:
             pair_bias = model.get_pair_bias(z)
 
         grad_input = f_input
-        if steering is not None and stochastic:
+        if has_restraints and stochastic:
             with torch.inference_mode(False):
                 q, c, p, pair_bias = map(_autograd_input, (q, c, p, pair_bias))
                 # The backward pass saves the denoiser indices and masks.
@@ -569,8 +571,13 @@ class KFoldECSI:
             estimates, scores = [], []
             with torch.inference_mode(False), torch.enable_grad():
                 s = _autograd_input(s)
+                batch_size = steering.config.tds_gradient_batch_size
+                if chunk_size is not None:
+                    batch_size = min(batch_size, chunk_size)
                 for particle, prior in zip(
-                    x_t.split(1, dim=1), x_T.split(1, dim=1), strict=True
+                    x_t.split(batch_size, dim=1),
+                    x_T.split(batch_size, dim=1),
+                    strict=True,
                 ):
                     particle = particle.detach().clone().requires_grad_(True)
                     prediction = self.inference_step(
@@ -615,14 +622,22 @@ class KFoldECSI:
 
             use_ode = t <= sde_end_time
             # A short schedule has no interior step in the usual progress window.
+            progress = step_idx / max(num_steps - 1, 1)
             observe = steering is not None and (
-                short_schedule
-                or steering.observes_weights(step_idx / max(num_steps - 1, 1))
+                short_schedule or steering.observes_weights(progress)
             )
 
             # Get denoised prediction \hat{x}_0
             x_0_hat, scores = run_step(
-                x_noisy, t, guided=observe and stochastic and not use_ode
+                x_noisy,
+                t,
+                guided=(
+                    observe
+                    and has_restraints
+                    and (short_schedule or progress >= guidance_start)
+                    and stochastic
+                    and not use_ode
+                ),
             )
 
             # Rotate x_0_hat toward x_t before centering.
@@ -633,8 +648,9 @@ class KFoldECSI:
 
             noise_transform = None
             if particles is not None and observe:
-                particles.observe(x_0_hat)
-                if step_idx % 3 == 0 and step_idx + 1 < num_steps:
+                particles.observe(x_0_hat, progress=progress)
+                interval = particles.guidance.config.resampling_interval
+                if step_idx % interval == 0 and step_idx + 1 < num_steps:
                     parents = particles.resample()
                     if parents is not None:
                         x_noisy = select_particles(x_noisy, parents)
@@ -661,8 +677,9 @@ class KFoldECSI:
             append_traj(x_t)
 
         if particles is not None:
-            if not particles.proposal_steps:
+            if has_restraints and not particles.proposal_steps:
                 logger.warning("No stochastic ECSI proposal was applied during steering.")
+            # Weigh the ECSI endpoint before the slot-specific Contact search.
             particles.observe(x_t)
             parents = particles.resample()
             if parents is not None:
