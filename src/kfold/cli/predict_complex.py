@@ -21,6 +21,7 @@ import logging
 import math
 import random
 import shutil
+from dataclasses import asdict, replace
 from pathlib import Path
 from time import perf_counter
 
@@ -29,9 +30,15 @@ import torch
 from kfold import __version__
 from kfold.cli.multigpu import distribute, launch
 from kfold.cli.prepare_apo import is_apo_prepared
-from kfold.inference.query import Query
+from kfold.inference.query import (
+    ContactConstraint,
+    Query,
+    parse_constraints,
+    parse_steering,
+)
 from kfold.inference.runner import KFoldRunner
 from kfold.model import KFold
+from kfold.steering_config import DEFAULT_STEERING
 
 logger = logging.getLogger("complex")
 
@@ -52,6 +59,55 @@ def _load_prepared_query(query: Query, apo_dir: Path) -> Query:
     return prepared
 
 
+def _completed_complex_matches(query: Query, job_dir: Path) -> bool:
+    settings_path = job_dir / "kfold_settings.json"
+    if not (job_dir / "done.txt").is_file() or not settings_path.is_file():
+        return False
+
+    previous = json.loads(settings_path.read_text())
+    previous_constraints = parse_constraints(previous.get("constraints", []))
+    if previous_constraints != query.constraints:
+        raise ValueError(
+            f"Constraints differ from the completed complex prediction in {job_dir}. "
+            "Use --stage complex --overwrite to rerun with the prepared apos."
+        )
+    saved = previous.get("steering", {})
+    # Older results used a positive weight as the enable switch.
+    if "physical_weight" in saved and "use_potentials" not in saved:
+        saved = {**saved, "use_potentials": bool(saved["physical_weight"])}
+    previous_steering = parse_steering(saved)
+    current = query.steering
+    relevant = {"max_parallel_samples", "physical_enabled"}
+    if current.physical_enabled:
+        relevant.update(("physical_weight", "physical_start"))
+    if current.physical_enabled or query.constraints:
+        relevant.add("resampling_interval")
+    if query.constraints:
+        relevant.update(("guidance_start", "tds_gradient_batch_size"))
+        for constraint in query.constraints:
+            relevant.add(
+                "contact" if isinstance(constraint, ContactConstraint) else "pocket"
+            )
+    if any(getattr(previous_steering, k) != getattr(current, k) for k in relevant):
+        raise ValueError(
+            f"Steering settings differ from the completed prediction in {job_dir}. "
+            "Use --stage complex --overwrite to rerun with the prepared apos."
+        )
+    return True
+
+
+def _pending_complex_query(
+    query: Query, job_dir: Path, apo_dir: Path, *, overwrite: bool
+) -> Query | None:
+    """Build the prediction input for a seed that needs to run."""
+    prepared = _load_prepared_query(query, apo_dir)
+    if not overwrite and _completed_complex_matches(query, job_dir):
+        return None
+
+    # Apply the current query's restraints and settings to the prepared apo input.
+    return replace(prepared, constraints=query.constraints, steering=query.steering)
+
+
 def dry_run(args: argparse.Namespace, queries: list[Query]) -> None:
     """Validate saved preparations and count pending inference jobs without writing."""
     pending = 0
@@ -59,15 +115,17 @@ def dry_run(args: argparse.Namespace, queries: list[Query]) -> None:
         for seed in args.seeds:
             job_dir = args.out_dir / query.name / f"{query.name}_seed-{seed}"
             apo_dir = job_dir.parent if args.share_apo_seeds is not None else job_dir
-            apo_ready = is_apo_prepared(query, apo_dir)
-            # Complex-only runs require prepared inputs, including completed jobs.
-            if args.stage == "complex":
-                _load_prepared_query(query, apo_dir)
-            elif apo_ready and not args.overwrite:
-                Query.load(apo_dir / "query.json")
-
-            if (job_dir / "done.txt").is_file() and not args.overwrite and apo_ready:
-                continue
+            # An all-stage dry run also counts jobs whose apo will be prepared.
+            if args.stage == "complex" or (
+                not args.overwrite and is_apo_prepared(query, apo_dir)
+            ):
+                if (
+                    _pending_complex_query(
+                        query, job_dir, apo_dir, overwrite=args.overwrite
+                    )
+                    is None
+                ):
+                    continue
 
             pending += 1
 
@@ -89,14 +147,11 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
         for seed in args.seeds:
             job_dir = args.out_dir / query.name / f"{query.name}_seed-{seed}"
             apo_dir = job_dir.parent if args.share_apo_seeds is not None else job_dir
-            if (
-                (job_dir / "done.txt").is_file()
-                and not args.overwrite
-                and is_apo_prepared(query, apo_dir)
-            ):
-                continue
-            prepared = _load_prepared_query(query, apo_dir)
-            pending.append((prepared, seed, job_dir))
+            inference_query = _pending_complex_query(
+                query, job_dir, apo_dir, overwrite=args.overwrite
+            )
+            if inference_query is not None:
+                pending.append((inference_query, seed, job_dir))
 
     n_jobs = len(queries) * len(args.seeds)
     n_pending = len(pending)
@@ -159,7 +214,10 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
             "use_struct_encoder": not args.disable_struct_encoder,
             "use_rna_encoder": not args.disable_rna_encoder,
             "kernel_backend": args.kernel_backend,
+            "constraints": query.to_dict().get("constraints", []),
         }
+        if query.constraints or query.steering != DEFAULT_STEERING:
+            settings["steering"] = asdict(query.steering)
         if args.share_apo_seeds is not None:
             settings["share_apo_seeds"] = args.share_apo_seeds
             settings["num_shared_apos"] = args.num_shared_apos

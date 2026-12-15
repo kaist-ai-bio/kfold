@@ -19,9 +19,19 @@ import logging
 import os
 from pathlib import Path
 
-from kfold.inference.query import Query
+from kfold.inference.query import Query, parse_steering
 
 logger = logging.getLogger("cli")
+
+
+_STEERING_OPTIONS = (
+    ("physical-weight", float, "VDW penalty weight (default: 0.08)."),
+    ("physical-start", float, "VDW start fraction (default: 0.40)."),
+    ("guidance-start", float, "Pocket and Contact start fraction (default: 0.10)."),
+    ("resampling-interval", int, "Steps between resampling attempts (default: 3)."),
+    ("tds-gradient-batch-size", int, "Samples per TDS gradient batch (default: 1)."),
+    ("max-parallel-samples", int, "Diffusion batch limit (default: 10)."),
+)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -108,6 +118,25 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default=100,
         help="Number of diffusion steps (default: 100).",
     )
+    steering = parser.add_argument_group("Inference steering")
+    steering.add_argument(
+        "--use-potentials",
+        action=argparse.BooleanOptionalAction,
+        help="Enable interchain VDW reweighting (default: off).",
+    )
+    for flag, dtype, description in _STEERING_OPTIONS:
+        steering.add_argument(f"--{flag}", type=dtype, help=description)
+    for kind in ("pocket", "contact"):
+        for field, description in (
+            ("weight", "energy weight"),
+            ("gain", "proposal scale"),
+            ("cap", "proposal cap in standard deviation units"),
+        ):
+            steering.add_argument(
+                f"--{kind}-{field}",
+                type=float,
+                help=f"{kind.title()} {description}. Overrides the query setting.",
+            )
     # Model selection, devices, components, and cache.
     parser.add_argument(
         "--model-path",
@@ -266,10 +295,30 @@ def _load_queries(args: argparse.Namespace) -> list[Query]:
     if not paths:
         raise ValueError(f"No JSON/YAML query files found in {args.input}.")
 
+    # Explicit CLI steering settings override each query's own settings.
+    steering_keys = ["use_potentials"] + [
+        flag.replace("-", "_") for flag, _, _ in _STEERING_OPTIONS
+    ]
+    steering_overrides = {
+        key: value
+        for key in steering_keys
+        if (value := getattr(args, key, None)) is not None
+    }
+    for kind in ("pocket", "contact"):
+        overrides = {
+            name: value
+            for name in ("weight", "gain", "cap")
+            if (value := getattr(args, f"{kind}_{name}", None)) is not None
+        }
+        if overrides:
+            steering_overrides[kind] = overrides
+
     # Load queries and reject names that would share an output directory.
     queries = [Query.load(path) for path in paths]
     names = set()
     for query in queries:
+        if steering_overrides:
+            query.steering = parse_steering(steering_overrides, defaults=query.steering)
         if query.name in names:
             raise ValueError(f"Duplicate query name: {query.name!r}.")
         names.add(query.name)

@@ -152,6 +152,8 @@ The default `--stage all` prepares apos and predicts complexes.
 | `--save-distogram` | Off | Compute and save distogram arrays. |
 | `--save-trajectory` | Off | Compute and save diffusion trajectories. |
 
+See [Inference steering](#inference-steering) for examples and the [steering parameters](#steering-parameters) for CLI flags and defaults.
+
 The apo adapter is off by default; `--enable-apo-adapter` may improve structures for some systems at additional runtime cost.
 
 The protein structure encoder is enabled by default and can improve final complex structures, particularly for antibody–antigen systems.
@@ -308,6 +310,119 @@ bonds:
 This connects atom `NZ` of chain A residue 20 to atom `C08` of chain C residue 1.
 The chains, residues, and atom names must exist in the query's prepared structure.
 Self-bonds and duplicate bonds are rejected.
+
+### Inference steering
+
+Use either method independently or combine them in the same prediction.
+
+- [Twisted Diffusion Sampling (TDS)](#pocket-and-contact-constraints) guides structures toward specified binding pockets or contacts using distance restraints.
+- [Feynman–Kac steering (FKS)](#physical-potentials) favors samples with less interchain overlap during resampling. It requires at least two samples.
+
+#### Pocket and contact constraints
+
+Add a top-level `constraints` list to enable TDS.
+Add one `pocket` item per pocket. List the contact pairs together under `contacts`.
+
+```yaml
+# The query defines chains A, B, C, and D.
+constraints:
+  - pocket:
+      binder: B
+      sites: [[A, 12], [A, 13], [A, 14]]
+      max_distance: 8.0
+  - pocket:
+      binder: D
+      sites: [[C, 15], [C, 16]]  # max_distance defaults to 6.0 Å.
+  - contacts:
+      - [[A, 13], [B, 5], 5.0]
+      - [[A, 14], [B, 6]]  # Defaults to 5.0 Å.
+```
+
+| Field | Description |
+| --- | --- |
+| `pocket.binder` | Query chain ID of the partner that should occupy the pocket. |
+| `pocket.sites` | Non-empty list of sites that define the Pocket. For each site, the nearest binder–site heavy-atom pair is compared with the cutoff. |
+| `pocket.max_distance` | Upper distance bound in Å, from 4 to 20. Defaults to 6. |
+| `pocket.force` | Optional `true`. Supplying a pocket enables guidance. |
+| `contacts` | List of site pairs `[site1, site2]`. Add an optional third value to set the upper distance bound in Å, from 4 to 20. It defaults to 5 and applies to the closest pair of heavy atoms between the sites. |
+
+A polymer site is `[chain_id, residue_index]` with 1-based indexing in the query sequence.
+For a single-component ligand, use `[chain_id, atom_name]` with the atom name in the prepared ligand.
+Each pocket can specify its own binder, sites, and distance bound.
+
+Start with the [Pocket-only](../examples/steering/pocket.yaml), [Contact-only](../examples/steering/contact.yaml), or [combined](../examples/steering/pocket_contact.yaml) example.
+
+```bash
+kfold --input examples/steering/pocket_contact.yaml --out-dir predictions/pocket_contact/ \
+  --num-steps 100 --num-samples 5 --num-recycles 4
+```
+
+Add `--dry-run` to validate the query and report pending jobs before loading models.
+
+#### Physical potentials
+
+Use the [physical-only example](../examples/steering/physical_fks.yaml) without constraints or the
+[full steering example](../examples/steering/inference_settings.yaml) with Pocket and Contact.
+
+```bash
+kfold --input examples/steering/physical_fks.yaml --out-dir predictions/physical/ --num-samples 5
+kfold --input examples/steering/contact.yaml --out-dir predictions/contact_vdw/ --use-potentials
+```
+
+Enable FKS with `--use-potentials` or `steering.use_potentials: true`.
+Setting the weight alone leaves the switch unchanged. A zero weight removes the penalty.
+Use `--no-use-potentials` to disable FKS for an input that enables it.
+
+FKS subtracts weighted overlap from the log reward, sharing one resampling step with any restraints.
+The TDS proposal gradients only use restraints. Both start fractions are independent.
+Enabled rewards are evaluated once more at the endpoint before any Contact correction,
+even if their start fraction falls after the observation window.
+
+Overlap is the sum of `max(0, 0.775 × (r₁ + r₂) − distance)` over interchain heavy-atom pairs using RDKit van der Waals radii in Å.
+Single-atom chains and chain pairs with an explicit covalent connection are excluded.
+
+#### Steering parameters
+
+A CLI flag overrides its corresponding field for every input in that invocation.
+Omitted settings use the defaults below. Pocket and Contact settings apply when their constraints are present.
+
+| Input field | CLI flag | Default | Effect |
+| --- | --- | --- | --- |
+| `steering.pocket.weight` | `--pocket-weight` | `64.0` | Scales the proposal gradient and particle reward. |
+| `steering.pocket.gain` | `--pocket-gain` | `1.0` | Scales the proposal shift before clipping. Increase this first to strengthen guidance while keeping distance bounds and reward weights fixed. |
+| `steering.pocket.cap` | `--pocket-cap` | `4.0` (4σ) | Caps each particle's shift L2 norm at `cap × σ` (σ is the SDE noise standard deviation). Test a higher cap if shifts often reach it. |
+| `steering.contact.weight` | `--contact-weight` | `16.0` | Scales the proposal gradient and particle reward. |
+| `steering.contact.gain` | `--contact-gain` | `2.0` | Scales the proposal shift before clipping. Increase this first to strengthen guidance while keeping distance bounds and reward weights fixed. |
+| `steering.contact.cap` | `--contact-cap` | `8.0` (8σ) | Caps each particle's shift L2 norm at `cap × σ` (σ is the SDE noise standard deviation). Test a higher cap if shifts often reach it. |
+| `steering.use_potentials` | `--use-potentials` / `--no-use-potentials` | `false` | Enable physical FKS during resampling. |
+| `steering.physical_weight` | `--physical-weight` | `0.08` | Scale the interchain overlap penalty when enabled. |
+| `steering.physical_start` | `--physical-start` | `0.40` | Fraction of the sampling schedule at which FKS starts. |
+| `steering.guidance_start` | `--guidance-start` | `0.10` | Start fraction for Pocket and Contact rewards and TDS proposals. |
+| `steering.resampling_interval` | `--resampling-interval` | `3` | Attempt shared resampling at multiples of this step interval during observation. |
+| `steering.tds_gradient_batch_size` | `--tds-gradient-batch-size` | `1` | Process this many samples together for TDS gradients, up to the parallel limit. |
+| `steering.max_parallel_samples` | `--max-parallel-samples` | `10` | Limit samples per diffusion forward pass, including ordinary inference. |
+
+Start fractions range from 0 to 1. Weights, gains and caps must be finite and non-negative.
+The interval and batch limits must be positive integers. Use smaller batches to reduce memory use.
+The number of outputs is set by `--num-samples`.
+
+#### Default sampling schedules
+
+The table uses zero-based step indices for a 100-step run. The first three rows show the default
+TDS schedule. Adding FKS starts overlap scoring at step 40 and keeps the same end step.
+The last row shows FKS without distance restraints.
+
+| Steering mode | TDS proposal steps | Particle weight observation steps | First SI ODE step | Final coordinate correction |
+| --- | --- | --- | --- | --- |
+| Pocket only | 10–89 | 10–89 | 90 | None |
+| Contact only | 10–72 | 10–74 | 73 | Contact rigid-body correction |
+| Pocket and Contact | 10–72 | 10–89 for both | 73 | Contact rigid-body correction with Pocket preservation |
+| Physical FKS only | None | 40–89 | 73 | None |
+
+The sampler attempts resampling every three steps within the observation window and once at the endpoint.
+Changing `--num-steps` scales the observation windows with sampling progress.
+The switch to SI ODE depends on diffusion time. The default threshold is `0.1`, reduced to `0.014` for Pocket without Contact.
+When both restraint types are present, each keeps its own weight and proposal scale.
 
 ## Apo structures
 

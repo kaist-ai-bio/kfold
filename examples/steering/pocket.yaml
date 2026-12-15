@@ -1,0 +1,10 @@
+name: steering-pocket
+sequences:
+- protein:
+    id: [A, B]
+    sequence: SKLVGGFSEWKDPDAYTTKIVKAMESKLFEKLSLPNQPEVSFLRYREQIVSGVNYCMRVKIGSDFYDLHIYVPLGSTGDIKSHLIQLTDLHLASELTHSH
+constraints:
+  - pocket:
+      binder: B
+      sites: [['A', 12], ['A', 13], ['A', 14]]
+      max_distance: 6.0  # Defaults to 6.0 Å when omitted.

@@ -1,0 +1,9 @@
+name: steering-physical-fks
+sequences:
+- protein:
+    id: [A, B]
+    sequence: SKLVGGFSEWKDPDAYTTKIVKAMESKLFEKLSLPNQPEVSFLRYREQIVSGVNYCMRVKIGSDFYDLHIYVPLGSTGDIKSHLIQLTDLHLASELTHSH
+
+# Physical FKS only. Use at least two samples for resampling.
+steering:
+  use_potentials: true
