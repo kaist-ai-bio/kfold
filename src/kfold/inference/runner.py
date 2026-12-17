@@ -55,6 +55,15 @@ ASSETS_REPO_ID = "kaist-ai-bio/kfold-assets"
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class FoldingSample:
+    """Coordinates and confidence for one sample."""
+
+    coordinates: np.ndarray
+    confidence_summary: dict
+    confidence_scores: dict[str, np.ndarray]
+
+
 @dataclass
 class FoldingResult:
     """Predictions, confidence metrics, and the apo/prior candidates used as inputs.
@@ -82,6 +91,22 @@ class FoldingResult:
     def num_samples(self) -> int:
         """Return the number of predicted coordinate samples."""
         return len(self.coordinates)
+
+    @property
+    def best_index(self) -> int:
+        """Index of the sample with the highest ranking score."""
+        return max(
+            range(self.num_samples),
+            key=lambda i: self.confidence_summary[i]["complex"]["ranking_score"],
+        )
+
+    @property
+    def best(self) -> FoldingSample:
+        """Return the highest-ranked sample."""
+        i = self.best_index
+        return FoldingSample(
+            self.coordinates[i], self.confidence_summary[i], self.confidence_scores[i]
+        )
 
     def save(
         self,

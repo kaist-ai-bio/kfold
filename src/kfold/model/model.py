@@ -749,18 +749,29 @@ class KFold(torch.nn.Module):
         z: torch.Tensor
             The updated tensor of shape (B, L, L, c_z).
         """
+        # Input embedding
+        s_inputs, z_inputs = self.input_embedder(f_input)
+
+        # Embedding of the apo state into the pair representation.
+        z_inputs = z_inputs + self.apo_module(f_input, feature_taps=feature_taps)
+
+        z = self._recycle(f_input, num_recycles, s_lm, z_inputs)
+        return s_inputs, s_lm, z
+
+    def _recycle(
+        self,
+        f_input: FoldingInput,
+        num_recycles: int,
+        s_lm: torch.Tensor,
+        z_inputs: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run pair recycling and refinement on prepared inputs."""
         dtype = torch.get_autocast_dtype(f_input.device.type)
 
         # Parcae theory: stable channel-wise state decay (a) and
         # Euler-discretized normalized input injection (b).
         a, b = self._parcae_discretized_dynamics()  # [C_z], [C_z, C_z]
         a, b = a.to(dtype), b.to(dtype)
-
-        # Input embedding
-        s_inputs, z_inputs = self.input_embedder(f_input)
-
-        # Embedding of the apo state into the pair representation.
-        z_inputs = z_inputs + self.apo_module(f_input, feature_taps=feature_taps)
 
         # Initialize an independent pair-state z_0 instead of recycling from zeros.
         z = self._init_parcae_pair_state(z_inputs)
@@ -781,7 +792,7 @@ class KFold(torch.nn.Module):
         # Refinement iteration
         z = self.refine_stack(self.linear_refine(z), pair_mask)
 
-        return s_inputs, s_lm, z
+        return z
 
     # ============================================================
     # Utility Methods

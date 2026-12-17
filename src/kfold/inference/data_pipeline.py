@@ -67,6 +67,7 @@ class InputDataPipeline:
         *,
         apos: list[list[ApoChain] | list[ApoMultimer]],
         priors: list[list[ApoChain] | list[ApoMultimer]],
+        prefix: RefStructure | None = None,
     ) -> InferenceInput:
         """Build model features from a query and its prepared candidates.
 
@@ -82,6 +83,8 @@ class InputDataPipeline:
             Aligned, tokenized apo candidates in query.protein_entries order.
         priors: list[list[ApoChain] | list[ApoMultimer]]
             Aligned prior candidates in the same entry order.
+        prefix : RefStructure | None
+            Prepared reference for all entries before the final entry.
 
         Returns
         -------
@@ -99,7 +102,7 @@ class InputDataPipeline:
         tokenizer_rng = np.random.default_rng(np.random.SeedSequence([seed, 1]))
 
         # Build reference chains and bonds from the query.
-        ref_struct = self.build_reference_structure(query)
+        ref_struct = self.build_reference_structure(query, prefix=prefix)
         num_apo = max((len(candidates) for candidates in apos), default=1)
 
         # Place aligned apo and prior coordinates onto query chain copies.
@@ -224,13 +227,17 @@ class InputDataPipeline:
                     torch.from_numpy(chain.fa_tokens)
                 )
 
-    def build_reference_structure(self, query: Query) -> RefStructure:
+    def build_reference_structure(
+        self, query: Query, *, prefix: RefStructure | None = None
+    ) -> RefStructure:
         """Build chains for each query entry and copy, then add the specified bonds.
 
         Parameters
         ----------
         query : Query
             Validated query describing sequences, copies, and bonds.
+        prefix : RefStructure | None
+            Prepared reference for all entries before the final entry.
 
         Returns
         -------
@@ -240,9 +247,15 @@ class InputDataPipeline:
         """
         chain_metas: list[ChainInfo] = []
         chains: list[Chain] = []
-        entity_ids = itertools.count(1)
-        asym_ids = itertools.count(1)
-        asym_by_name: dict[str, int] = {}
+        entries = query.sequences
+        if prefix is not None:
+            chain_metas.extend(prefix.metadata.chains)
+            chains.extend(prefix.chains)
+            entries = entries[-1:]
+
+        entity_ids = itertools.count(max((c.entity_id for c in chains), default=0) + 1)
+        asym_ids = itertools.count(len(chains) + 1)
+        asym_by_name = {c.name: c.asym_id for c in chain_metas}
         # Collect bonded atoms before preparing copy-specific ligand chemistry.
         bonded_atoms: dict[str, dict[int, set[str]]] = defaultdict(dict)
         for bond in query.bonds:
@@ -250,7 +263,7 @@ class InputDataPipeline:
                 bonded_atoms[chain_id].setdefault(residue_index, set()).add(atom)
 
         # Build entity chains once, then expand them into the requested copies.
-        for entry in query.sequences:
+        for entry in entries:
             if isinstance(entry, ProteinPair):
                 entity_chains = [
                     structure_preparation.prepare_ref_chain(
