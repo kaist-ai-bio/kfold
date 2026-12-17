@@ -23,7 +23,7 @@ dependencies = [
   "pyyaml",
   # apo sampler
   "numba",
-  "atlasfold>=1.0.4",
+  "atlasfold[template]>=1.1.2",
 ]
 
 [project.scripts]

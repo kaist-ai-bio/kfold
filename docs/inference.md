@@ -131,9 +131,13 @@ The default `--stage all` prepares apos and predicts complexes.
 | `--stage` | `all` | Prepare apo structures and predict complexes (`all`), prepare apo structures only (`apo`), predict complex structures (`complex`), or predict protein–ligand binding affinity only (`affinity`). |
 | `--affinity` | Off | Also predict and log protein–ligand binding affinity. See [affinity inference](affinity-inference.md). |
 | `--seeds` | `1` | One or more unique positive complex inference seeds. |
-| `--apo-config` | Built-in defaults | YAML settings for apo batching and AtlasFold sampling. |
+| `--apo-config` | Built-in defaults | YAML settings for AtlasFold inference. |
 | `--num-apos` | `1` | Generated apos per protein entry per inference seed without shared seeds (1–5). |
 | `--share-apo-seeds` | Off | Unique positive AtlasFold seeds for generating an apo ensemble shared across inference seeds. |
+| `--template-search` | Off | [Search PDB templates](#templates) from protein sequences during apo generation. |
+| `--template-dir` | None | Local mmCIF directory or AlphaFold 3 database directory for offline template search. |
+| `--max-template-date` | `2021-09-30` | Latest PDB release date (`YYYY-MM-DD`) for automatic template search. |
+| `--template-search-cpus` | `8` | Number of CPU threads for template search. |
 | `--num-shared-apos` | `5` | Maximum apo candidates used per protein entry with shared seeds (1–5). |
 | `--num-samples` | `5` | Complex predictions per query/seed. |
 | `--num-recycles` | `10` / `3` | Model recycling iterations. `10` for folding, including `--affinity`; `3` for affinity-only prediction. |
@@ -177,19 +181,21 @@ The default configuration is shown below.
 
 ```yaml
 max_tokens_per_batch: 1024
-monomer:
-  num_recycles: 4
-  mlm_prob: 0.15
-  num_samples: 5
-  num_steps: null # AtlasFold's dynamic scheduling
-multimer:
-  num_recycles: 4
-  mlm_prob: 0.15
-  num_samples: 5
-  num_steps: 100
+num_recycles: 4
+mlm_prob: 0.15
+num_samples: 5
+num_steps: dynamic # 20/30/100 for single chains, 100 for protein pairs
+template_search: false
+template_dir: null
+pdb_seqres: null
+template_root_dir: null
+max_template_date: 2021-09-30
+template_search_cpus: 8
 ```
 
 `max_tokens_per_batch` controls the trade-off between throughput and memory use ([see AtlasFold](https://github.com/SeonghwanSeo/atlasfold/tree/main#performance-and-gpu-memory)).
+`num_steps: dynamic` uses 20 diffusion steps up to 512 residues, 30 up to 1024, and 100 for longer single-chain proteins, and always uses 100 steps for protein pairs.
+Command-line flags (`--template-search`, `--template-dir`, `--max-template-date`, `--template-search-cpus`) override the corresponding YAML values.
 
 ## Input format
 
@@ -214,6 +220,8 @@ sequences:
 | `modifications` | No | List of [residue modifications](#residue-modifications). |
 | `apo` | No | Optional apo structure paths to use instead of automatic generation. |
 | `prior` | No | List of separate prior structure paths; requires `apo`. |
+| `templates` | No | Optional list of [template structures](#templates) for apo generation; `[]` disables template search for this entry. |
+| `msa` | No | Optional path to a single-chain A3M file for [template search](#templates). |
 
 The copies in one entry use the same set of apo and prior structures.
 To provide different structures for chains with the same sequence, put them in separate entries.
@@ -221,7 +229,7 @@ To provide different structures for chains with the same sequence, put them in s
 ### Protein pairs
 
 Use `protein_pair` for two proteins whose relative positions are preserved in the starting structure, such as the heavy and light chains of a Fab.
-Pair structures are generated automatically with AtlasFold-Multimer (AtlasFold-M), or you can provide your own.
+Pair structures are generated automatically with AtlasFold, or you can provide your own.
 For antibody–antigen prediction with a Fab, group the heavy and light chains in one `protein_pair` entry and specify the antigen as a separate `protein` entry.
 
 | Field | Required | Description |
@@ -231,6 +239,8 @@ For antibody–antigen prediction with a Fab, group the heavy and light chains i
 | `modifications1`, `modifications2` | No | Residue modifications for each component. |
 | `apo` | No | Optional two-chain structure paths to use instead of automatic generation. |
 | `prior` | No | List of separate two-chain prior paths; requires `apo`. |
+| `templates1`, `templates2` | No | Optional lists of [template structures](#templates) for each component; `[]` disables template search for that component. |
+| `msa1`, `msa2` | No | Optional paths to single-chain A3M files for [template search](#templates) for each component. |
 
 Use `id1: H` and `id2: L` for one pair.
 For multiple copies, the two ID lists must have the same length and are paired by position.
@@ -316,7 +326,7 @@ These are generated automatically, or you can provide your own.
 
 ### Automatic generation
 
-K-Fold generates apo structures with AtlasFold for individual proteins and AtlasFold-Multimer for protein pairs.
+K-Fold generates apo structures with AtlasFold for both individual proteins and protein pairs.
 
 By default, apo structures are generated separately for each complex inference seed.
 Use `--num-apos` to choose how many apo structures to generate for each protein entry per inference seed (1–5; default: 1).
@@ -333,6 +343,54 @@ This generates three apo candidates per entry using AtlasFold seeds `7`, `11`, a
 Selection is reproducible for a given inference seed, and entries with fewer candidates use all available candidates.
 By default, up to five candidates are used per entry.
 Selecting a subset leaves the prior ensemble unchanged.
+
+### Templates
+
+AtlasFold runs without templates by default.
+Templates can be searched automatically from protein sequences (`--template-search`), searched from per-chain A3M files (`msa` or `msa1`/`msa2`), or provided explicitly (`templates` or `templates1`/`templates2`).
+Each chain uses up to two templates; if more than two are supplied for a chain, only the first two are used.
+On a given chain, `templates` and `msa` are mutually exclusive, and neither can be combined with `apo`.
+
+Search templates from protein sequences or a local database:
+
+```bash
+# Search templates from protein sequences
+kfold --input query.yaml --out-dir predictions/ --template-search
+
+# Offline search with a local AlphaFold 3 or mmCIF database directory
+kfold --input query.yaml --out-dir predictions/ --template-search --template-dir /data/af3
+```
+
+By default, AtlasFold downloads the PDB SEQRES database and candidate mmCIF structures under `~/.cache/atlasfold/` (configurable via `template_root_dir` in `--apo-config`) and filters templates by `--max-template-date` (default `2021-09-30`).
+For a separate SEQRES FASTA file with `--template-dir`, set `pdb_seqres` in `--apo-config`.
+
+To search from an A3M alignment or supply local mmCIF templates directly, add `msa` or `templates` to a protein entry (or `msa1`/`msa2`, `templates1`/`templates2` on a `protein_pair`):
+
+```yaml
+name: templated_query
+sequences:
+  - protein:
+      id: A
+      sequence: MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQANL
+      msa: alignments/chain_a.a3m
+  - protein:
+      id: B
+      sequence: GGHVDHGKSTTTGHLIYK
+      templates:
+        - path: templates/ref.cif
+          chain_id: A
+```
+
+Relative paths are resolved from the query file's directory; inline A3M or mmCIF strings are not supported.
+MSAs are used only for template search, and the first sequence in each A3M file must match the corresponding protein sequence.
+Each `templates` entry accepts:
+
+- `path`: Path to an mmCIF file.
+- `chain_id`: Optional author chain ID in the template mmCIF; required for multi-chain files.
+- `query_indices`, `template_indices`: Optional zero-based, strictly increasing residue index lists of equal length mapping the query to the template.
+  Omit both for automatic alignment.
+
+Set `templates: []` on a chain to opt out of `--template-search` for that chain.
 
 ### Providing apo structures
 
@@ -391,6 +449,7 @@ With `--share-apo-seeds`, `query.json`, `apo_setting.json`, and `apo/` are saved
 Sample indices start at 0.
 `query.json` references the saved apo and prior PDB files using relative paths; move the whole seed directory, or the whole target directory when sharing apos, to keep these references valid.
 Apo files use `monomer-{i}_apo.pdb` and `monomer-{i}_prior.pdb`, or `multimer-{i}_apo.pdb` and `multimer-{i}_prior.pdb` for protein pairs.
+When templates are used for an entry, `monomer-{i}_templates.json` (or `multimer-{i}_templates.json`) records the resolved templates.
 The number i is the 1-based position in the full `sequences` list, including non-protein entries.
 
 ### Ranking and confidence summaries

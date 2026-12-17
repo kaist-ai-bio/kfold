@@ -44,7 +44,8 @@ query = Query(
 
 Direct constructors require lists for `id`, ligand `ccd`, and `ProteinPair.id1` and `ProteinPair.id2`, such as `id1=["H"]` and `id2=["L"]`.
 For multiple protein-pair copies, `id1` and `id2` must have the same length and are paired by position.
-Provided `apo` and `prior` values must be lists of absolute `pathlib.Path` objects pointing to existing files.
+Provided `apo` and `prior` values must be lists of absolute `pathlib.Path` objects pointing to existing files; `msa` (`msa1`/`msa2`) and `Template.path` take a single absolute `pathlib.Path`.
+Templates use `Template(path=Path(...).resolve(), chain_id=..., query_indices=..., template_indices=...)`.
 Modifications use `Modification(index=4, ccd="SEP")`; bonds use `Bond(atom1=("A", 20, "NZ"), atom2=("C", 1, "C08"))`.
 
 ## Options
@@ -82,11 +83,11 @@ See the [inference options](inference.md#command-line-options) for the quality, 
 | `ccd` | `None` | Custom `CCD` object; loads the release CCD when omitted. |
 | `apo_config` | `None` | `ApoConfig` for apo generation; same defaults as the CLI. |
 | `cache_dir` | `None` | Download cache for CCD and AtlasFold assets. |
-| `share_atlaslm` | `True` | Reuse K-Fold's AtlasLM; otherwise load one shared by the apo samplers. |
+| `share_atlaslm` | `True` | Reuse K-Fold's AtlasLM; otherwise load one for AtlasFold. |
 | `verbose` | `True` | Emit INFO logs for initialization and prediction stages. |
 
 Pass `cache_dir` to both `KFold.from_pretrained()` and `KFoldRunner()` to use the same custom cache throughout.
-Apo models are loaded on first use and cached on the GPU for subsequent predictions.
+AtlasFold is loaded on first use and cached on the GPU for subsequent predictions.
 
 ### Prediction
 
@@ -171,8 +172,9 @@ prediction = apo_runner.predict(
 ```
 
 Pass a single sequence for a monomer or a tuple of two sequences for a protein pair.
+To use templates with `ApoRunner`, resolve them from a query entry with `templates = apo_runner.resolve_templates(name, entry)` and pass `templates=templates` to `apo_runner.predict()`.
 The result contains `apos` and `priors`.
 To use this configuration for automatic generation, pass `apo_config=config` to `KFoldRunner`.
 
-Apo models stay loaded for repeated calls.
-Call `apo_runner.unload_models()` when finished to release the folding models while retaining AtlasLM.
+AtlasFold stays loaded for repeated calls.
+Call `apo_runner.unload_models()` when finished to release the folding model while retaining AtlasLM.

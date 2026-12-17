@@ -18,7 +18,7 @@ import copy
 import json
 import logging
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from functools import cached_property
 from importlib.metadata import version
 from pathlib import Path
@@ -484,10 +484,13 @@ class KFoldRunner:
                     if isinstance(entry, ProteinPair)
                     else entry.sequence
                 )
+                target_name = f"{query.name}_{prefix}"
+                templates = self.apo_runner.resolve_templates(target_name, entry)
                 prediction = self.apo_runner.predict(
-                    f"{query.name}_{prefix}",
+                    target_name,
                     sequence,
                     seeds=[seed * 10 + i for i in range(1, num_apos + 1)],
+                    templates=templates,
                 )
                 apos[index] = prediction.apos
                 priors[index] = prediction.priors
@@ -512,7 +515,7 @@ class KFoldRunner:
             "version": version("atlasfold"),
             "seed": seed,
             "num_apos": num_apos,
-            **asdict(self.apo_config),
+            **self.apo_config.to_dict(),
         }
         self._log("Prediction complete in %.2f s.", perf_counter() - prediction_start)
         return result

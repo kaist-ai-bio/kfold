@@ -19,7 +19,7 @@ import copy
 import json
 import logging
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from importlib.metadata import version
 from pathlib import Path
@@ -27,6 +27,8 @@ from time import perf_counter
 
 import gemmi
 import torch
+from atlasfold.data.template_input import ChainTemplates
+from atlasfold.runner_multimer import MultimerInput
 
 from kfold.cli.multigpu import distribute, launch
 from kfold.data.utils.io.structure import read_gemmi_structure
@@ -34,9 +36,13 @@ from kfold.inference.apo_runner import (
     ApoConfig,
     ApoRunner,
     apo_output_prefix,
+    build_template_search,
+    entry_has_template_work,
+    entry_needs_template_search,
+    resolve_entry_templates,
     save_apo_and_prior,
 )
-from kfold.inference.query import ProteinPair, ProteinSequence, Query
+from kfold.inference.query import ProteinPair, ProteinSequence, Query, Template
 
 logger = logging.getLogger("apo")
 
@@ -46,6 +52,7 @@ class ApoInput:
     query_name: str
     sequence_index: int
     entry: ProteinSequence | ProteinPair
+    templates: ChainTemplates | None = None
 
     @property
     def name(self) -> str:
@@ -58,11 +65,46 @@ class ApoInput:
         )
 
     @property
-    def sequence(self) -> str | tuple[str, str]:
-        """Sequence or sequence pair."""
+    def chains(self) -> tuple[str, ...]:
+        """One or two protein chain sequences."""
         if isinstance(self.entry, ProteinPair):
             return self.entry.sequence1, self.entry.sequence2
-        return self.entry.sequence
+        return (self.entry.sequence,)
+
+    @property
+    def source_key(self) -> tuple:
+        """Deduplication key before template search/resolution."""
+        if isinstance(self.entry, ProteinPair):
+            specs = (
+                (_template_spec_key(self.entry.templates1), self.entry.msa1),
+                (_template_spec_key(self.entry.templates2), self.entry.msa2),
+            )
+        else:
+            specs = ((_template_spec_key(self.entry.templates), self.entry.msa),)
+        return (self.chains, specs)
+
+    @property
+    def dedup_key(self) -> tuple:
+        """Deduplication key after template resolution."""
+        return (self.chains, _resolved_templates_key(self.templates))
+
+
+def load_apo_config(args: argparse.Namespace) -> ApoConfig:
+    """Load ApoConfig YAML if provided and apply CLI template overrides."""
+    config = ApoConfig.load(args.apo_config) if args.apo_config else ApoConfig()
+    overrides = {}
+    if getattr(args, "template_search", False):
+        overrides["template_search"] = True
+    if getattr(args, "template_dir", None) is not None:
+        overrides["template_dir"] = args.template_dir.expanduser().resolve()
+    if getattr(args, "max_template_date", None) is not None:
+        overrides["max_template_date"] = args.max_template_date
+    if getattr(args, "template_search_cpus", None) is not None:
+        overrides["template_search_cpus"] = args.template_search_cpus
+    if overrides:
+        config = replace(config, **overrides)
+    config.validate_paths()
+    return config
 
 
 def iter_apo_entries(query: Query) -> Iterable[tuple[int, ProteinSequence | ProteinPair]]:
@@ -84,33 +126,9 @@ def is_apo_prepared(query: Query, save_dir: Path) -> bool:
     return True
 
 
-def _save_pdb_ensemble(paths: list[Path], save_path: Path) -> None:
-    """Combine provided structures into one PDB with consecutive model numbers."""
-    ensemble = gemmi.Structure()
-    metadata = []
-    for path in paths:
-        for model in read_gemmi_structure(path):
-            metadata.append(
-                {
-                    "model": len(ensemble) + 1,
-                    "source": str(path),
-                    "source_model": model.num,
-                }
-            )
-            model = model.clone()
-            model.num = len(ensemble) + 1
-            ensemble.add_model(model)
-    if not len(ensemble):
-        raise ValueError(f"Cannot save an empty ensemble to {save_path}.")
-    ensemble.write_pdb(str(save_path))
-    save_path.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
-
-
 def dry_run(args: argparse.Namespace, queries: list[Query]) -> None:
     """Check apo configuration and reusable structures, and report pending jobs."""
-    # Check for a valid apo configuration file if provided
-    if args.apo_config:
-        ApoConfig.load(args.apo_config)
+    load_apo_config(args)
 
     if args.share_apo_seeds is not None:
         jobs = [(query, args.out_dir / query.name) for query in queries]
@@ -151,7 +169,7 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
     """Prepare apo structures for all queries."""
     start = perf_counter()
 
-    config = ApoConfig.load(args.apo_config) if args.apo_config else ApoConfig()
+    config = load_apo_config(args)
 
     # Different logic is used for per-seed apo generation vs. shared apo seeds.
     is_shared = args.share_apo_seeds is not None
@@ -200,6 +218,7 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
                 prior_paths = entry.prior if entry.prior is not None else entry.apo
                 _save_pdb_ensemble(entry.apo, apo_dir / f"{prefix}_apo.pdb")
                 _save_pdb_ensemble(prior_paths, apo_dir / f"{prefix}_prior.pdb")
+                (apo_dir / f"{prefix}_templates.json").unlink(missing_ok=True)
                 done.touch()
             else:
                 # Queue this entry for apo generation in the GPU workers.
@@ -207,7 +226,12 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
                     ApoInput(query_name=query.name, sequence_index=index, entry=entry)
                 )
 
-    num_entries = sum(len({item.sequence for item in items}) for items in inputs.values())
+    if inputs:
+        _resolve_queued_templates(inputs, config, args.cache_dir)
+
+    num_entries = sum(
+        len({item.dedup_key for item in items}) for items in inputs.values()
+    )
     logger.info(
         "Apo preparation: %d jobs pending (%d complete); GPUs %s.",
         len(jobs),
@@ -232,7 +256,8 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
         for index, entry in iter_apo_entries(prepared):
             is_multimer = isinstance(entry, ProteinPair)
             prefix = apo_output_prefix(index, multimer=is_multimer)
-            # Update the entry to point to the saved apo/prior paths
+            # Clear template/MSA fields before assigning generated or copied apo paths.
+            _clear_template_and_msa_fields(entry)
             entry.apo = [apo_dir / f"{prefix}_apo.pdb"]
             entry.prior = [apo_dir / f"{prefix}_prior.pdb"]
         prepared.save(save_dir / "query.json")
@@ -247,7 +272,7 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
         settings = {
             "version": version("atlasfold"),
             "apo_seeds": apo_seeds,
-            **asdict(config),
+            **config.to_dict(),
         }
         with open(save_dir / "apo_setting.json", "w") as f:
             json.dump(settings, f, indent=2)
@@ -258,9 +283,9 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
 def _distribute_inputs(
     inputs: dict[int | None, list[ApoInput]], num_gpus: int, method: str
 ) -> list[dict[int | None, list[ApoInput]]]:
-    """Distribute sequence/CLI seed pairs, keeping duplicate targets together."""
+    """Distribute (chains/templates, CLI seed) pairs, keeping duplicates together."""
     entries = {
-        (item.sequence, seed): item for seed, items in inputs.items() for item in items
+        (item.dedup_key, seed): item for seed, items in inputs.items() for item in items
     }
     ordered_entries = sorted(
         entries,
@@ -280,8 +305,8 @@ def _distribute_inputs(
         {} for _ in range(num_workers)
     ]
     for seed, items in inputs.items():
-        for item in sorted(items, key=lambda item: entry_order[(item.sequence, seed)]):
-            rank = entry_ranks[entry_order[(item.sequence, seed)]]
+        for item in sorted(items, key=lambda item: entry_order[(item.dedup_key, seed)]):
+            rank = entry_ranks[entry_order[(item.dedup_key, seed)]]
             worker_inputs[rank].setdefault(seed, []).append(item)
     return worker_inputs
 
@@ -294,7 +319,7 @@ def _worker(
     config: ApoConfig,
 ) -> None:
     try:
-        # Initialize the shared language model before loading either folding model.
+        # Initialize the shared language model before loading AtlasFold-Multimer.
         work = "apo runner initialization"
         runner = ApoRunner(
             torch.device("cuda", gpu_id),
@@ -304,93 +329,209 @@ def _worker(
             verbose=False,
         )
 
-        # Process monomers and multimers separately to release each model afterward.
-        kinds = sorted({item.entry.kind for items in inputs.values() for item in items})
-        for kind in kinds:
-            model_name = "AtlasFold-Multimer" if kind == "protein_pair" else "AtlasFold"
+        total = sum(len(items) for items in inputs.values())
+        unique_total = sum(
+            len({item.dedup_key for item in items}) for items in inputs.values()
+        )
+        completed = 0
+        logger.info(
+            "AtlasFold-Multimer prediction started: %d targets (%d unique).",
+            total,
+            unique_total,
+        )
 
-            # Count output entries and unique prediction targets separately per seed.
-            total = sum(
-                item.entry.kind == kind for items in inputs.values() for item in items
-            )
-            unique_total = sum(
-                len({item.sequence for item in items if item.entry.kind == kind})
-                for items in inputs.values()
-            )
-            completed = 0
-            logger.info(
-                "%s prediction started: %d targets (%d unique).",
-                model_name,
-                total,
-                unique_total,
-            )
+        model_start = perf_counter()
+        work = "AtlasFold-Multimer model loading"
+        runner.load_model()
 
-            # Load the apo folding model
-            model_start = perf_counter()
-            work = f"{model_name} model loading"
-            runner.load_model(multimer=kind == "protein_pair")
+        # Shared preparation batches each target once, independently of CLI seeds.
+        for seed, seed_inputs in inputs.items():
+            # Predict each unique (chains, templates) target once per seed.
+            inputs_by_key: dict[tuple, list[ApoInput]] = {}
+            for item in seed_inputs:
+                inputs_by_key.setdefault(item.dedup_key, []).append(item)
+            inputs_by_name = {items[0].name: items for items in inputs_by_key.values()}
+            if not inputs_by_name:
+                continue
+            apo_inputs = [
+                MultimerInput(name, items[0].chains, items[0].templates)
+                for name, items in inputs_by_name.items()
+            ]
+            # Generate all requested apo seeds within each AtlasFold-M batch.
+            apo_seeds = (
+                args.share_apo_seeds
+                if seed is None
+                else [seed * 10 + i for i in range(1, args.num_apos + 1)]
+            )
+            work = f"AtlasFold-Multimer prediction (seeds={apo_seeds})"
+            batch_start = perf_counter()
+            for results in runner.predict_iter_batch(apo_inputs, apo_seeds):
+                time_per_job = (perf_counter() - batch_start) / len(results)
 
-            # Shared preparation batches each target once, independently of CLI seeds.
-            for seed, seed_inputs in inputs.items():
-                # Predict each sequence once per seed and retain every output target.
-                inputs_by_sequence: dict[str | tuple[str, str], list[ApoInput]] = {}
-                for item in seed_inputs:
-                    if item.entry.kind == kind:
-                        inputs_by_sequence.setdefault(item.sequence, []).append(item)
-                inputs_by_name = {
-                    items[0].name: items for items in inputs_by_sequence.values()
-                }
-                if not inputs_by_name:
-                    continue
-                apo_inputs = [
-                    (name, items[0].sequence) for name, items in inputs_by_name.items()
-                ]
-                # Generate all requested apo seeds within each AtlasFold batch.
-                apo_seeds = (
-                    args.share_apo_seeds
-                    if seed is None
-                    else [seed * 10 + i for i in range(1, args.num_apos + 1)]
-                )
-                work = f"{model_name} prediction (seeds={apo_seeds})"
+                # Save pdbs
+                for result in results:
+                    for item in inputs_by_name[result.name]:
+                        save_dir = args.out_dir / item.query_name
+                        if seed is not None:
+                            save_dir /= f"{item.query_name}_seed-{seed}"
+                        save_apo_and_prior(result, save_dir, item.sequence_index)
+                        (save_dir / "apo" / f"{item.output_prefix}.done").touch()
+                    completed += 1
+                    logger.info(
+                        "AtlasFold-Multimer completed: %s (seeds=%s), "
+                        "length=%d, %.2f s [%d/%d].",
+                        result.name,
+                        apo_seeds,
+                        len(inputs_by_name[result.name][0].entry),
+                        time_per_job,
+                        completed,
+                        unique_total,
+                    )
+                del result, results
                 batch_start = perf_counter()
-                for results in runner.predict_iter_batch(apo_inputs, apo_seeds):
-                    time_per_job = (perf_counter() - batch_start) / len(results)
 
-                    # Save pdbs
-                    for result in results:
-                        for item in inputs_by_name[result.name]:
-                            save_dir = args.out_dir / item.query_name
-                            if seed is not None:
-                                save_dir /= f"{item.query_name}_seed-{seed}"
-                            save_apo_and_prior(result, save_dir, item.sequence_index)
-                            (save_dir / "apo" / f"{item.output_prefix}.done").touch()
-                        completed += 1
-                        logger.info(
-                            "%s completed: %s (seeds=%s), length=%d, %.2f s [%d/%d].",
-                            model_name,
-                            result.name,
-                            apo_seeds,
-                            len(inputs_by_name[result.name][0].entry),
-                            time_per_job,
-                            completed,
-                            unique_total,
-                        )
-                    del result, results
-                    batch_start = perf_counter()
+        # Free GPU memory after prediction
+        runner.unload_models()
 
-            # Free GPU memory after prediction
-            runner.unload_models()
-
-            logger.info(
-                "%s prediction completed: %d targets (%d unique), total=%.1f s.",
-                model_name,
-                total,
-                completed,
-                perf_counter() - model_start,
-            )
+        logger.info(
+            "AtlasFold-Multimer prediction completed: %d targets (%d unique), "
+            "total=%.1f s.",
+            total,
+            completed,
+            perf_counter() - model_start,
+        )
     except torch.cuda.OutOfMemoryError:
         logger.error(
             f"Apo GPU {gpu_id}: out of memory during {work}. "
             "Lower max_tokens_per_batch in the apo YAML configuration."
         )
         raise
+
+
+def _save_pdb_ensemble(paths: list[Path], save_path: Path) -> None:
+    """Combine provided structures into one PDB with consecutive model numbers."""
+    ensemble = gemmi.Structure()
+    metadata = []
+    for path in paths:
+        for model in read_gemmi_structure(path):
+            metadata.append(
+                {
+                    "model": len(ensemble) + 1,
+                    "source": str(path),
+                    "source_model": model.num,
+                }
+            )
+            model = model.clone()
+            model.num = len(ensemble) + 1
+            ensemble.add_model(model)
+    if not len(ensemble):
+        raise ValueError(f"Cannot save an empty ensemble to {save_path}.")
+    ensemble.write_pdb(str(save_path))
+    save_path.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
+
+
+def _clear_template_and_msa_fields(entry: ProteinSequence | ProteinPair) -> None:
+    if isinstance(entry, ProteinPair):
+        entry.templates1 = None
+        entry.templates2 = None
+        entry.msa1 = None
+        entry.msa2 = None
+    else:
+        entry.templates = None
+        entry.msa = None
+
+
+def _resolve_queued_templates(
+    inputs: dict[int | None, list[ApoInput]],
+    config: ApoConfig,
+    cache_dir: Path | None,
+) -> None:
+    """Resolve and search templates once in the main process before worker launch."""
+    all_items = [item for items in inputs.values() for item in items]
+    if not all_items:
+        return
+
+    needs_search = any(
+        entry_needs_template_search(item.entry, config.template_search)
+        for item in all_items
+    )
+    searcher = (
+        build_template_search(config, cache_dir=cache_dir) if needs_search else None
+    )
+
+    unique_items: dict[tuple, ApoInput] = {}
+    for item in all_items:
+        if entry_has_template_work(item.entry, config.template_search):
+            unique_items.setdefault(item.source_key, item)
+
+    resolved_by_key: dict[tuple, ChainTemplates | None] = {}
+    total = len(unique_items)
+    for step, (source_key, item) in enumerate(unique_items.items(), start=1):
+        start = perf_counter()
+        resolved = resolve_entry_templates(
+            item.name,
+            item.entry,
+            template_search=config.template_search,
+            searcher=searcher,
+        )
+        resolved_by_key[source_key] = resolved
+        parts = [
+            f"{chain}=["
+            + ", ".join(
+                f"{Path(hit.path).name.partition('.')[0]}"
+                + (f"_{hit.chain_id}" if hit.chain_id else "")
+                for hit in hits
+            )
+            + "]"
+            for chain, hits in (resolved or {}).items()
+        ]
+        logger.info(
+            "Template resolution [%d/%d] %s: %s (%.2fs).",
+            step,
+            total,
+            item.name,
+            ", ".join(parts) if parts else "none",
+            perf_counter() - start,
+        )
+
+    for item in all_items:
+        item.templates = resolved_by_key.get(item.source_key)
+
+
+def _template_spec_key(templates: list[Template] | None) -> tuple | None:
+    if templates is None:
+        return None
+    return tuple(
+        (
+            template.path,
+            template.chain_id,
+            tuple(template.query_indices) if template.query_indices is not None else None,
+            tuple(template.template_indices)
+            if template.template_indices is not None
+            else None,
+        )
+        for template in templates
+    )
+
+
+def _resolved_templates_key(templates: ChainTemplates | None) -> tuple:
+    if not templates:
+        return ()
+    return tuple(
+        (
+            chain_id,
+            tuple(
+                (
+                    str(Path(hit.path).resolve()),
+                    hit.chain_id,
+                    tuple(hit.query_indices) if hit.query_indices is not None else None,
+                    tuple(hit.template_indices)
+                    if hit.template_indices is not None
+                    else None,
+                )
+                for hit in hits
+            ),
+        )
+        for chain_id, hits in sorted(templates.items())
+        if hits
+    )
