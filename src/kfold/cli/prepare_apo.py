@@ -335,13 +335,13 @@ def _worker(
         )
         completed = 0
         logger.info(
-            "AtlasFold-Multimer prediction started: %d targets (%d unique).",
+            "AtlasFold prediction started: %d targets (%d unique).",
             total,
             unique_total,
         )
 
         model_start = perf_counter()
-        work = "AtlasFold-Multimer model loading"
+        work = "AtlasFold model loading"
         runner.load_model()
 
         # Shared preparation batches each target once, independently of CLI seeds.
@@ -363,7 +363,7 @@ def _worker(
                 if seed is None
                 else [seed * 10 + i for i in range(1, args.num_apos + 1)]
             )
-            work = f"AtlasFold-Multimer prediction (seeds={apo_seeds})"
+            work = f"AtlasFold prediction (seeds={apo_seeds})"
             batch_start = perf_counter()
             for results in runner.predict_iter_batch(apo_inputs, apo_seeds):
                 time_per_job = (perf_counter() - batch_start) / len(results)
@@ -378,8 +378,7 @@ def _worker(
                         (save_dir / "apo" / f"{item.output_prefix}.done").touch()
                     completed += 1
                     logger.info(
-                        "AtlasFold-Multimer completed: %s (seeds=%s), "
-                        "length=%d, %.2f s [%d/%d].",
+                        "AtlasFold completed: %s (seeds=%s), length=%d, %.2f s [%d/%d].",
                         result.name,
                         apo_seeds,
                         len(inputs_by_name[result.name][0].entry),
@@ -394,8 +393,7 @@ def _worker(
         runner.unload_models()
 
         logger.info(
-            "AtlasFold-Multimer prediction completed: %d targets (%d unique), "
-            "total=%.1f s.",
+            "AtlasFold prediction completed: %d targets (%d unique), total=%.1f s.",
             total,
             completed,
             perf_counter() - model_start,
