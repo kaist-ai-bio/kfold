@@ -55,10 +55,10 @@ class ApoConfig:
     """AtlasFold-M apo generation and template search settings."""
 
     max_tokens_per_batch: int = 1024
-    num_recycles: int = 4
-    mlm_prob: float = 0.15
+    num_recycles: int = 10
+    mlm_prob: float = 0.20
     num_samples: int = 5
-    num_steps: int | Literal["dynamic"] = "dynamic"
+    num_steps: int | Literal["dynamic"] = 200
     template_search: bool = False
     template_dir: Path | None = None
     pdb_seqres: Path | None = None
@@ -301,9 +301,9 @@ def resolve_num_steps(num_steps: int | Literal["dynamic"], chains: Sequence[str]
 
 
 def _sample_ranking_score(sample) -> float:
-    """Score single-chain predictions by pTM + 0.5 * fraction_disordered."""
+    """Score single-chain predictions by avg_plddt and multimers by ranking_score."""
     if len(sample.chains) == 1:
-        return float(sample.ptm + 0.5 * sample.fraction_disordered)
+        return float(sample.avg_plddt)
     return float(sample.ranking_score)
 
 
@@ -547,24 +547,22 @@ class ApoRunner:
                         samples = [
                             sample for (s, _), sample in out.outputs.items() if s == seed
                         ]
-                        samples.sort(key=_sample_ranking_score, reverse=True)
+                        samples.sort(
+                            key=lambda sample: (
+                                -_sample_ranking_score(sample),
+                                sample.sample_index,
+                            )
+                        )
                         # Convert native atom14 predictions into K-Fold atom37 candidates.
                         predictions = []
                         for rank, sample in enumerate(samples, start=1):
-                            score = _sample_ranking_score(sample)
-                            confidence_scores = dict(sample.confidence_scores)
-                            if len(sample.chains) == 1:
-                                confidence_scores["complex"] = {
-                                    **confidence_scores["complex"],
-                                    "ranking_score": score,
-                                }
                             metadata.append(
                                 {
                                     "seed": seed,
                                     "sample_index": sample.sample_index,
                                     "rank_in_seed": rank,
-                                    "ranking_score": score,
-                                    "confidence_scores": confidence_scores,
+                                    "ranking_score": float(sample.ranking_score),
+                                    "confidence_scores": sample.confidence_scores,
                                 }
                             )
                             chains = []
