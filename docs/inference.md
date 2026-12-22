@@ -180,10 +180,10 @@ The default configuration is shown below.
 
 ```yaml
 max_tokens_per_batch: 1024
-num_recycles: 4
+num_recycles: 3
 mlm_prob: 0.15
 num_samples: 5
-num_steps: dynamic # 20/30/100 for single chains, 100 for protein pairs
+num_steps: dynamic
 template_search: false
 template_dir: null
 pdb_seqres: null
@@ -193,7 +193,7 @@ template_search_cpus: 8
 ```
 
 `max_tokens_per_batch` controls the trade-off between throughput and memory use ([see AtlasFold](https://github.com/SeonghwanSeo/atlasfold/tree/main#performance-and-gpu-memory)).
-`num_steps: dynamic` uses 20 diffusion steps up to 512 residues, 30 up to 1024, and 100 for longer single-chain proteins, and always uses 100 steps for protein pairs.
+`num_steps: dynamic` uses 50 diffusion steps up to 512 total residues and 100 steps for longer targets.
 Command-line flags (`--template-search`, `--template-dir`, `--max-template-date`, `--template-search-cpus`) override the corresponding YAML values.
 
 ## Input format
@@ -347,7 +347,7 @@ Selecting a subset leaves the prior ensemble unchanged.
 
 AtlasFold runs without templates by default.
 Templates can be searched automatically from protein sequences (`--template-search`), searched from per-chain A3M files (`msa` or `msa1`/`msa2`), or provided explicitly (`templates` or `templates1`/`templates2`).
-Each chain uses up to two templates; if more than two are supplied for a chain, only the first two are used.
+Each chain uses up to three templates; if more than three are supplied for a chain, only the first three are used.
 On a given chain, `templates` and `msa` are mutually exclusive, and neither can be combined with `apo`.
 
 Search templates from protein sequences or a local database:

@@ -55,10 +55,10 @@ class ApoConfig:
     """AtlasFold-M apo generation and template search settings."""
 
     max_tokens_per_batch: int = 1024
-    num_recycles: int = 10
-    mlm_prob: float = 0.20
+    num_recycles: int = 3
+    mlm_prob: float = 0.15
     num_samples: int = 5
-    num_steps: int | Literal["dynamic"] = 200
+    num_steps: int | Literal["dynamic"] = "dynamic"
     template_search: bool = False
     template_dir: Path | None = None
     pdb_seqres: Path | None = None
@@ -290,13 +290,8 @@ def resolve_num_steps(num_steps: int | Literal["dynamic"], chains: Sequence[str]
     """Resolve diffusion step count for single-chain or multimer AtlasFold-M inputs."""
     if type(num_steps) is int:
         return num_steps
-    if len(chains) > 1:
-        return 100
-    length = len(chains[0])
-    if length <= 512:
-        return 20
-    if length <= 1024:
-        return 30
+    if sum(len(chain) for chain in chains) <= 512:
+        return 50
     return 100
 
 
