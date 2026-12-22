@@ -60,9 +60,7 @@ class ApoInput:
 
     @property
     def output_prefix(self) -> str:
-        return apo_output_prefix(
-            self.sequence_index, multimer=isinstance(self.entry, ProteinPair)
-        )
+        return apo_output_prefix(self.sequence_index, multimer=self.entry.is_multimer)
 
     @property
     def chains(self) -> tuple[str, ...]:
@@ -119,8 +117,7 @@ def is_apo_prepared(query: Query, save_dir: Path) -> bool:
     if not (save_dir / "query.json").is_file():
         return False
     for index, entry in iter_apo_entries(query):
-        is_multimer = isinstance(entry, ProteinPair)
-        prefix = apo_output_prefix(index, multimer=is_multimer)
+        prefix = apo_output_prefix(index, multimer=entry.is_multimer)
         if not (save_dir / "apo" / f"{prefix}.done").is_file():
             return False
     return True
@@ -154,7 +151,7 @@ def dry_run(args: argparse.Namespace, queries: list[Query]) -> None:
     for query, save_dir in jobs:
         # Validate reusable entries even when other entries are unfinished.
         for index, entry in iter_apo_entries(query):
-            prefix = apo_output_prefix(index, multimer=isinstance(entry, ProteinPair))
+            prefix = apo_output_prefix(index, multimer=entry.is_multimer)
             if not (save_dir / "apo" / f"{prefix}.done").is_file():
                 continue
             for role in ("apo", "prior"):
@@ -207,8 +204,7 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
                 path.unlink()
 
         for index, entry in iter_apo_entries(query):
-            is_multimer = isinstance(entry, ProteinPair)
-            prefix = apo_output_prefix(index, multimer=is_multimer)
+            prefix = apo_output_prefix(index, multimer=entry.is_multimer)
             done = apo_dir / f"{prefix}.done"
             # Reuse completed entries within a partially prepared job.
             if done.is_file() and not args.overwrite:
@@ -254,8 +250,7 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
         apo_dir = save_dir.resolve() / "apo"
         prepared = copy.deepcopy(query)
         for index, entry in iter_apo_entries(prepared):
-            is_multimer = isinstance(entry, ProteinPair)
-            prefix = apo_output_prefix(index, multimer=is_multimer)
+            prefix = apo_output_prefix(index, multimer=entry.is_multimer)
             # Clear template/MSA fields before assigning generated or copied apo paths.
             _clear_template_and_msa_fields(entry)
             entry.apo = [apo_dir / f"{prefix}_apo.pdb"]

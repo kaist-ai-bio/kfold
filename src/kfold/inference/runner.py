@@ -42,12 +42,7 @@ from kfold.inference.apo_runner import (
     load_multimer_apo,
 )
 from kfold.inference.data_pipeline import InferenceInput, InputDataPipeline
-from kfold.inference.query import (
-    LigandSequence,
-    ProteinPair,
-    ProteinSequence,
-    Query,
-)
+from kfold.inference.query import ProteinPair, ProteinSequence, Query
 from kfold.model import KFold
 from kfold.utils import confidence_metrics
 
@@ -475,9 +470,7 @@ class KFoldRunner:
             if isinstance(entry, (ProteinSequence, ProteinPair))
         )
         for index, (sequence_index, entry) in enumerate(protein_entries):
-            prefix = apo_output_prefix(
-                sequence_index, multimer=isinstance(entry, ProteinPair)
-            )
+            prefix = apo_output_prefix(sequence_index, multimer=entry.is_multimer)
             if not entry.apo:
                 sequence = (
                     (entry.sequence1, entry.sequence2)
@@ -588,7 +581,7 @@ class KFoldRunner:
         if compute_affinity and not query.supports_affinity:
             reason = (
                 "the query has no ligand"
-                if not any(isinstance(entry, LigandSequence) for entry in query.sequences)
+                if not query.has_ligand
                 else "affinity requires one protein chain and one noncovalent ligand"
             )
             logger.warning("%s: disabling affinity because %s.", query.name, reason)

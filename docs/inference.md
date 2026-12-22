@@ -145,7 +145,6 @@ The default `--stage all` prepares apos and predicts complexes.
 | `--kernel` | `auto` | Backend for K-Fold and AtlasFold apo preparation: `auto`, `triton`, `cuequiv`, or `torch`; `auto` prefers Triton, then cuEquivariance, then PyTorch. |
 | `--gpu-ids` | `0` | Unique non-negative visible CUDA device IDs. |
 | `--disable-struct-encoder` | Off | Disable the protein structure encoder to save memory. |
-| `--disable-rna-encoder` | Off | Disable the RNA encoder; only for queries without RNA. |
 | `--enable-apo-adapter` | Off | Adapt complex structure predictions using apo representations. |
 | `--cpu-offload` | Off | Offload encoders to CPU: less GPU memory, more CPU memory and transfer time. |
 | `--cache-dir` | Hugging Face default | Download cache for model weights and CCD. |

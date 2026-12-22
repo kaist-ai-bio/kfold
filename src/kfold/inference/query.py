@@ -231,6 +231,7 @@ class PolymerSequence(BaseSequence):
 class ProteinSequence(PolymerSequence):
     ctype: ClassVar[C.ChainType] = C.ChainType.PROTEIN
     kind: ClassVar[str] = "protein"
+    is_multimer: ClassVar[bool] = False
     apo: list[Path] | None = None
     prior: list[Path] | None = None
     templates: list[Template] | None = None
@@ -288,6 +289,7 @@ class ProteinPair:
 
     kind: ClassVar[str] = "protein_pair"
     ctype: ClassVar[C.ChainType] = C.ChainType.PROTEIN
+    is_multimer: ClassVar[bool] = True
     id1: list[str]
     id2: list[str]
     sequence1: str
@@ -577,6 +579,45 @@ class Query:
             and len(ligands[0]) == 1
             and not self.bonds
         )
+
+    @property
+    def has_protein(self) -> bool:
+        """Return whether the query contains any protein entries."""
+        return any(
+            isinstance(entry, (ProteinSequence, ProteinPair)) for entry in self.sequences
+        )
+
+    @property
+    def has_protein_pair(self) -> bool:
+        """Return whether the query contains any protein pair entries."""
+        return any(isinstance(entry, ProteinPair) for entry in self.sequences)
+
+    @property
+    def has_ligand(self) -> bool:
+        """Return whether the query contains any ligand entries."""
+        return any(isinstance(entry, LigandSequence) for entry in self.sequences)
+
+    @property
+    def has_dna(self) -> bool:
+        """Return whether the query contains any DNA chains."""
+        return any(isinstance(entry, DNASequence) for entry in self.sequences)
+
+    @property
+    def has_rna(self) -> bool:
+        """Return whether the query contains any RNA chains."""
+        return any(isinstance(entry, RNASequence) for entry in self.sequences)
+
+    def get_entries(self, *ctype: str | C.ChainType) -> list[Sequence]:
+        """Return all entries matching the specified chain types."""
+        ctype_set = set()
+        for c in ctype:
+            if isinstance(c, str):
+                c = c.upper()
+                if c not in C.ChainType.__members__:
+                    raise ValueError(f"Unknown chain type: {c!r}.")
+                c = C.ChainType[c]
+            ctype_set.add(c)
+        return [entry for entry in self.sequences if entry.ctype in ctype_set]
 
     @property
     def protein_entries(self) -> list[ProteinSequence | ProteinPair]:

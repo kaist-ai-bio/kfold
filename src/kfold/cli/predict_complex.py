@@ -111,10 +111,11 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
 
     # Invalidate previous completion records and run the pending GPU jobs.
     if pending:
+        use_rna_encoder = any(query.has_rna for query, _, _ in pending)
         logger.info(
             "Settings: struct_encoder=%s, rna_encoder=%s, kernel=%s, cpu_offload=%s.",
             "disabled" if args.disable_struct_encoder else "enabled",
-            "disabled" if args.disable_rna_encoder else "enabled",
+            "enabled" if use_rna_encoder else "disabled",
             args.kernel_backend,
             "enabled" if args.cpu_offload else "disabled",
         )
@@ -157,7 +158,7 @@ def run(args: argparse.Namespace, queries: list[Query]) -> None:
             "model_path": args.model_path,
             "num_steps": args.num_steps,
             "use_struct_encoder": not args.disable_struct_encoder,
-            "use_rna_encoder": not args.disable_rna_encoder,
+            "use_rna_encoder": any(q.has_rna for q in queries),
             "kernel_backend": args.kernel_backend,
         }
         if args.share_apo_seeds is not None:
@@ -270,7 +271,7 @@ def _worker(
             device=torch.device("cuda", gpu_id),
             cache_dir=args.cache_dir,
             use_struct_encoder=not args.disable_struct_encoder,
-            use_rna_encoder=not args.disable_rna_encoder,
+            use_rna_encoder=any(query.has_rna for query, _, _ in jobs),
             use_apo_adapter=args.enable_apo_adapter,
             cpu_offload=args.cpu_offload,
             kernel_backend=args.kernel_backend,

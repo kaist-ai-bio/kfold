@@ -112,7 +112,6 @@ Use the documented score definitions and the user's evaluation criteria when sum
 ## Handle common failures
 
 - CUDA out of memory: inspect available VRAM and try `--cpu-offload` while retaining the requested scientific settings.
-  Disable the RNA encoder only for inputs without RNA.
   Choose whether to retain, offload, or disable the structure encoder using the [documented tradeoffs](docs/inference.md#command-line-options).
 - Triton kernel execution failure: rerun with `--kernel cuequiv` instead of `--kernel torch`, preserving the other prediction settings.
   The cuEquivariance backend requires the `cuequiv` installation extra (currently pinned to 0.10.0).

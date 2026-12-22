@@ -164,11 +164,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="Disable the apo structure encoder to save ~6 GB of GPU memory.",
     )
     parser.add_argument(
-        "--disable-rna-encoder",
-        action="store_true",
-        help="Disable the RNA encoder; only for queries without RNA.",
-    )
-    parser.add_argument(
         "--cpu-offload",
         action="store_true",
         help="Offload pretrained encoders to CPU to save GPU memory (slower).",

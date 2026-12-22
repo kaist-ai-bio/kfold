@@ -58,11 +58,11 @@ The optional `--enable-apo-adapter` flag affects complex structure prediction, b
 ```bash
 # Structures and affinity
 kfold --input query.yaml --out-dir predictions --seeds 1 --affinity \
-  --num-apos 1 --num-recycles 3 --disable-rna-encoder
+  --num-apos 1 --num-recycles 3
 
 # Affinity only
 kfold --stage affinity --input query.yaml --out-dir predictions --seeds 1 \
-  --num-apos 1 --num-recycles 3 --disable-rna-encoder
+  --num-apos 1 --num-recycles 3
 ```
 
 ### FEP+4

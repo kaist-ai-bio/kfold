@@ -25,7 +25,7 @@ import torch
 from kfold.cli import prepare_apo
 from kfold.cli.multigpu import distribute, launch
 from kfold.cli.predict_complex import _load_prepared_query
-from kfold.inference.query import LigandSequence, ProteinSequence, Query
+from kfold.inference.query import Query
 from kfold.inference.runner import KFoldRunner
 from kfold.model import KFold
 
@@ -37,10 +37,8 @@ def _query_identity(query: Query) -> tuple:
         raise ValueError(
             f"{query.name}: expected one protein chain and one noncovalent ligand."
         )
-    protein = next(
-        entry for entry in query.sequences if isinstance(entry, ProteinSequence)
-    )
-    ligand = next(entry for entry in query.sequences if isinstance(entry, LigandSequence))
+    protein = query.protein_entries[0]
+    ligand = query.get_entries("ligand")[0]
     return (
         protein.id,
         protein.sequence,
@@ -115,7 +113,7 @@ def _worker(
         device=device,
         cache_dir=args.cache_dir,
         use_struct_encoder=not args.disable_struct_encoder,
-        use_rna_encoder=not args.disable_rna_encoder,
+        use_rna_encoder=any(query.has_rna for query, _, _ in jobs),
         cpu_offload=args.cpu_offload,
         kernel_backend=args.kernel_backend,
     )
