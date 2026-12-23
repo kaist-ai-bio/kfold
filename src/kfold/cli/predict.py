@@ -17,6 +17,7 @@
 import argparse
 import logging
 import os
+from datetime import date
 from pathlib import Path
 
 from kfold.inference.query import Query
@@ -77,6 +78,28 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         nargs="+",
         help="Generate apos with these unique positive seeds "
         "and reuse them across inference seeds.",
+    )
+    # Apo template search settings.
+    parser.add_argument(
+        "--template-search",
+        action="store_true",
+        help="Search PDB templates from protein sequences for apo generation.",
+    )
+    parser.add_argument(
+        "--template-dir",
+        type=Path,
+        help="Local mmCIF database directory for offline template search.",
+    )
+    parser.add_argument(
+        "--max-template-date",
+        type=date.fromisoformat,
+        help="Latest PDB release date (YYYY-MM-DD) for automatic template search "
+        "(default: 2021-09-30).",
+    )
+    parser.add_argument(
+        "--template-search-cpus",
+        type=int,
+        help="Number of CPU threads for template search (default: 8).",
     )
     # Complex prediction settings.
     parser.add_argument(
@@ -141,11 +164,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="Disable the apo structure encoder to save ~6 GB of GPU memory.",
     )
     parser.add_argument(
-        "--disable-rna-encoder",
-        action="store_true",
-        help="Disable the RNA encoder; only for queries without RNA.",
-    )
-    parser.add_argument(
         "--cpu-offload",
         action="store_true",
         help="Offload pretrained encoders to CPU to save GPU memory (slower).",
@@ -207,7 +225,6 @@ def _download_models(model_path: str, cache_dir: Path | None) -> None:
 
     repo_ids = [
         "SeonghwanSeo/atlaslm-3b-base",
-        "SeonghwanSeo/atlasfold-260703",
         "SeonghwanSeo/atlasfold-m-260725",
         "kaist-ai-bio/kfold-assets",
     ]

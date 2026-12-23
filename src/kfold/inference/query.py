@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import ClassVar
 
 import yaml
+from atlasfold.data.template_input import TemplateInput
 from rdkit import Chem
 
 import kfold.constants as C
@@ -134,6 +135,69 @@ def _validate_structures(apo: list[Path] | None, prior: list[Path] | None) -> No
 
 
 @dataclasses.dataclass(kw_only=True)
+class Template:
+    path: Path
+    chain_id: str | None = None
+    query_indices: list[int] | None = None
+    template_indices: list[int] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.path, Path) or not self.path.is_absolute():
+            raise ValueError(f"'path' must be an absolute Path, got: {self.path!r}.")
+        if not self.path.is_file():
+            raise FileNotFoundError(f"Template file does not exist: {self.path}.")
+        self.to_atlasfold()
+
+    def to_atlasfold(self) -> TemplateInput:
+        """Convert to AtlasFold's TemplateInput."""
+        return TemplateInput(
+            path=self.path,
+            chain_id=self.chain_id,
+            query_indices=self.query_indices,
+            template_indices=self.template_indices,
+        )
+
+
+def _validate_template_inputs(
+    apo: list[Path] | None,
+    *chains: tuple[list[Template] | None, Path | None, int, str],
+) -> None:
+    """Validate per-chain template/MSA inputs and conflicts with provided apo."""
+    for templates, msa, sequence_length, suffix in chains:
+        templates_field = f"templates{suffix}"
+        msa_field = f"msa{suffix}"
+        if apo is not None and (templates is not None or msa is not None):
+            raise ValueError(
+                f"'apo' cannot be combined with '{templates_field}' or '{msa_field}'."
+            )
+        if templates is not None and msa is not None:
+            raise ValueError(
+                f"'{templates_field}' and '{msa_field}' are mutually exclusive."
+            )
+        if templates is not None:
+            if not isinstance(templates, list) or any(
+                not isinstance(t, Template) for t in templates
+            ):
+                raise ValueError(
+                    f"'{templates_field}' must be a list of Template objects."
+                )
+            for template in templates:
+                if (
+                    template.query_indices is not None
+                    and template.query_indices[-1] >= sequence_length
+                ):
+                    raise ValueError(
+                        f"'{templates_field}' query_indices exceed sequence length "
+                        f"{sequence_length}."
+                    )
+        if msa is not None:
+            if not isinstance(msa, Path) or not msa.is_absolute():
+                raise ValueError(f"'{msa_field}' must be an absolute Path, got: {msa!r}.")
+            if not msa.is_file():
+                raise FileNotFoundError(f"'{msa_field}' file does not exist: {msa}.")
+
+
+@dataclasses.dataclass(kw_only=True)
 class BaseSequence:
     id: list[str]
     description: str | None = None
@@ -167,12 +231,18 @@ class PolymerSequence(BaseSequence):
 class ProteinSequence(PolymerSequence):
     ctype: ClassVar[C.ChainType] = C.ChainType.PROTEIN
     kind: ClassVar[str] = "protein"
+    is_multimer: ClassVar[bool] = False
     apo: list[Path] | None = None
     prior: list[Path] | None = None
+    templates: list[Template] | None = None
+    msa: Path | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
         _validate_structures(self.apo, self.prior)
+        _validate_template_inputs(
+            self.apo, (self.templates, self.msa, len(self.sequence), "")
+        )
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -219,6 +289,7 @@ class ProteinPair:
 
     kind: ClassVar[str] = "protein_pair"
     ctype: ClassVar[C.ChainType] = C.ChainType.PROTEIN
+    is_multimer: ClassVar[bool] = True
     id1: list[str]
     id2: list[str]
     sequence1: str
@@ -227,6 +298,10 @@ class ProteinPair:
     modifications2: list[Modification] = dataclasses.field(default_factory=list)
     apo: list[Path] | None = None
     prior: list[Path] | None = None
+    templates1: list[Template] | None = None
+    templates2: list[Template] | None = None
+    msa1: Path | None = None
+    msa2: Path | None = None
     description: str | None = None
 
     def __post_init__(self) -> None:
@@ -242,6 +317,11 @@ class ProteinPair:
         _validate_polymer(self.sequence1, self.modifications1, self.ctype)
         _validate_polymer(self.sequence2, self.modifications2, self.ctype)
         _validate_structures(self.apo, self.prior)
+        _validate_template_inputs(
+            self.apo,
+            (self.templates1, self.msa1, len(self.sequence1), "1"),
+            (self.templates2, self.msa2, len(self.sequence2), "2"),
+        )
         if self.description is not None and not isinstance(self.description, str):
             raise ValueError("'description' must be a string.")
 
@@ -260,6 +340,15 @@ class ProteinPair:
 Sequence = ProteinSequence | DNASequence | RNASequence | LigandSequence | ProteinPair
 
 
+def _is_single_line_path(path: object) -> bool:
+    return (
+        isinstance(path, str)
+        and bool(path.strip())
+        and "\n" not in path
+        and "\r" not in path
+    )
+
+
 def _parse_sequence(entry: dict, base_dir: Path) -> Sequence:
     # Select the sequence type and validate its allowed fields.
     if not isinstance(entry, dict) or len(entry) != 1:
@@ -273,14 +362,24 @@ def _parse_sequence(entry: dict, base_dir: Path) -> Sequence:
             ]
             optional = common | {"modifications"}
             if kind == "protein":
-                optional |= {"apo", "prior"}
+                optional |= {"apo", "prior", "templates", "msa"}
             _check_fields(data, {"id", "sequence"}, optional)
         case "protein_pair":
             cls = ProteinPair
             _check_fields(
                 data,
                 {"id1", "id2", "sequence1", "sequence2"},
-                common | {"modifications1", "modifications2", "apo", "prior"},
+                common
+                | {
+                    "modifications1",
+                    "modifications2",
+                    "apo",
+                    "prior",
+                    "templates1",
+                    "templates2",
+                    "msa1",
+                    "msa2",
+                },
             )
         case "ligand":
             cls = LigandSequence
@@ -313,10 +412,38 @@ def _parse_sequence(entry: dict, base_dir: Path) -> Sequence:
         if (
             not isinstance(paths, list)
             or not paths
-            or any(not isinstance(path, str) or not path for path in paths)
+            or any(not _is_single_line_path(path) for path in paths)
         ):
             raise ValueError(f"'{field}' must be a non-empty list of path strings.")
         fields[field] = [(base_dir / path).resolve() for path in paths]
+    # Resolve provided A3M MSA file paths relative to the query file.
+    for field in ("msa", "msa1", "msa2"):
+        if field not in fields:
+            continue
+        path = fields[field]
+        if not _is_single_line_path(path):
+            raise ValueError(f"'{field}' must be an A3M file path string.")
+        fields[field] = (base_dir / path).resolve()
+    # Parse explicit structural templates and resolve their mmCIF paths.
+    for field in ("templates", "templates1", "templates2"):
+        if field not in fields:
+            continue
+        raw_templates = fields[field]
+        if not isinstance(raw_templates, list):
+            raise ValueError(f"'{field}' must be a list of template mappings.")
+        parsed_templates = []
+        for item in raw_templates:
+            _check_fields(
+                item,
+                {"path"},
+                {"chain_id", "query_indices", "template_indices"},
+            )
+            if not _is_single_line_path(item["path"]):
+                raise ValueError(f"'{field}' template 'path' must be a file path string.")
+            template_fields = dict(item)
+            template_fields["path"] = (base_dir / item["path"]).resolve()
+            parsed_templates.append(Template(**template_fields))
+        fields[field] = parsed_templates
     return cls(**fields)
 
 
@@ -454,6 +581,45 @@ class Query:
         )
 
     @property
+    def has_protein(self) -> bool:
+        """Return whether the query contains any protein entries."""
+        return any(
+            isinstance(entry, (ProteinSequence, ProteinPair)) for entry in self.sequences
+        )
+
+    @property
+    def has_protein_pair(self) -> bool:
+        """Return whether the query contains any protein pair entries."""
+        return any(isinstance(entry, ProteinPair) for entry in self.sequences)
+
+    @property
+    def has_ligand(self) -> bool:
+        """Return whether the query contains any ligand entries."""
+        return any(isinstance(entry, LigandSequence) for entry in self.sequences)
+
+    @property
+    def has_dna(self) -> bool:
+        """Return whether the query contains any DNA chains."""
+        return any(isinstance(entry, DNASequence) for entry in self.sequences)
+
+    @property
+    def has_rna(self) -> bool:
+        """Return whether the query contains any RNA chains."""
+        return any(isinstance(entry, RNASequence) for entry in self.sequences)
+
+    def get_entries(self, *ctype: str | C.ChainType) -> list[Sequence]:
+        """Return all entries matching the specified chain types."""
+        ctype_set = set()
+        for c in ctype:
+            if isinstance(c, str):
+                c = c.upper()
+                if c not in C.ChainType.__members__:
+                    raise ValueError(f"Unknown chain type: {c!r}.")
+                c = C.ChainType[c]
+            ctype_set.add(c)
+        return [entry for entry in self.sequences if entry.ctype in ctype_set]
+
+    @property
     def protein_entries(self) -> list[ProteinSequence | ProteinPair]:
         """Protein entries in query order, matching the prepared apo/prior lists."""
         return [
@@ -525,7 +691,11 @@ class Query:
             fields = {
                 key: value
                 for key, value in dataclasses.asdict(entry).items()
-                if value is not None and value != []
+                if value is not None
+                and not (
+                    key in ("modifications", "modifications1", "modifications2")
+                    and value == []
+                )
             }
             for field in ("apo", "prior"):
                 if field in fields:
@@ -535,6 +705,26 @@ class Query:
                         else str(path)
                         for path in fields[field]
                     ]
+            for field in ("msa", "msa1", "msa2"):
+                if field in fields:
+                    path = fields[field]
+                    fields[field] = (
+                        os.path.relpath(path, relative_to)
+                        if relative_to is not None
+                        else str(path)
+                    )
+            for field in ("templates", "templates1", "templates2"):
+                if field in fields:
+                    serialized_templates = []
+                    for item in fields[field]:
+                        template_dict = {k: v for k, v in item.items() if v is not None}
+                        template_dict["path"] = (
+                            os.path.relpath(template_dict["path"], relative_to)
+                            if relative_to is not None
+                            else str(template_dict["path"])
+                        )
+                        serialized_templates.append(template_dict)
+                    fields[field] = serialized_templates
             entries.append({entry.kind: fields})
         data = {"name": self.name, "sequences": entries}
         if self.bonds:

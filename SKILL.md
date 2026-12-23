@@ -21,7 +21,7 @@ Model weights and CCD assets download on first use; `--cache-dir` selects their 
 Read [the input format](docs/inference.md#input-format) before writing a query.
 Each YAML/JSON file describes one query with a unique name and a sequences list.
 Ligands require exactly one of ccd or smiles.
-Resolve relative structure paths from the query file's directory.
+Resolve relative structure, template, and MSA paths from the query file's directory.
 
 Outside a checkout, consult the matching version of the [K-Fold repository](https://github.com/kaist-ai-bio/kfold) for the linked docs.
 
@@ -68,7 +68,8 @@ kfold --stage affinity --input query.yaml --out-dir affinity-only
 Use the default settings for most systems and preserve explicit user settings.
 For additional compute, generally increase seeds; structure prediction usually does not need more than 10 recycles.
 For external structures and ensembles, follow [providing apo structures](docs/inference.md#providing-apo-structures).
-For Fab–antigen prediction, use a [protein pair](docs/inference.md#protein-pairs) for AtlasFold-M to prepare the heavy/light chains together, and specify the antigen separately.
+For template-guided apo generation, pass `--template-search` (or set `msa` / `templates` in the query); see [templates](docs/inference.md#templates).
+For Fab–antigen prediction, use a [protein pair](docs/inference.md#protein-pairs) for AtlasFold to prepare the heavy/light chains together, and specify the antigen separately.
 Use `--gpu-ids` for visible CUDA device IDs, accounting for CUDA_VISIBLE_DEVICES.
 Multiple CLI GPUs distribute query/seed jobs across separate worker processes.
 Use one CUDA device per Python API process.
@@ -111,7 +112,6 @@ Use the documented score definitions and the user's evaluation criteria when sum
 ## Handle common failures
 
 - CUDA out of memory: inspect available VRAM and try `--cpu-offload` while retaining the requested scientific settings.
-  Disable the RNA encoder only for inputs without RNA.
   Choose whether to retain, offload, or disable the structure encoder using the [documented tradeoffs](docs/inference.md#command-line-options).
 - Triton kernel execution failure: rerun with `--kernel cuequiv` instead of `--kernel torch`, preserving the other prediction settings.
   The cuEquivariance backend requires the `cuequiv` installation extra (currently pinned to 0.10.0).

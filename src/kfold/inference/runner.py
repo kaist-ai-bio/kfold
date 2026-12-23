@@ -18,7 +18,7 @@ import copy
 import json
 import logging
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from functools import cached_property
 from importlib.metadata import version
 from pathlib import Path
@@ -42,12 +42,7 @@ from kfold.inference.apo_runner import (
     load_multimer_apo,
 )
 from kfold.inference.data_pipeline import InferenceInput, InputDataPipeline
-from kfold.inference.query import (
-    LigandSequence,
-    ProteinPair,
-    ProteinSequence,
-    Query,
-)
+from kfold.inference.query import ProteinPair, ProteinSequence, Query
 from kfold.model import KFold
 from kfold.utils import confidence_metrics
 
@@ -475,19 +470,20 @@ class KFoldRunner:
             if isinstance(entry, (ProteinSequence, ProteinPair))
         )
         for index, (sequence_index, entry) in enumerate(protein_entries):
-            prefix = apo_output_prefix(
-                sequence_index, multimer=isinstance(entry, ProteinPair)
-            )
+            prefix = apo_output_prefix(sequence_index, multimer=entry.is_multimer)
             if not entry.apo:
                 sequence = (
                     (entry.sequence1, entry.sequence2)
                     if isinstance(entry, ProteinPair)
                     else entry.sequence
                 )
+                target_name = f"{query.name}_{prefix}"
+                templates = self.apo_runner.resolve_templates(target_name, entry)
                 prediction = self.apo_runner.predict(
-                    f"{query.name}_{prefix}",
+                    target_name,
                     sequence,
                     seeds=[seed * 10 + i for i in range(1, num_apos + 1)],
+                    templates=templates,
                 )
                 apos[index] = prediction.apos
                 priors[index] = prediction.priors
@@ -512,7 +508,7 @@ class KFoldRunner:
             "version": version("atlasfold"),
             "seed": seed,
             "num_apos": num_apos,
-            **asdict(self.apo_config),
+            **self.apo_config.to_dict(),
         }
         self._log("Prediction complete in %.2f s.", perf_counter() - prediction_start)
         return result
@@ -585,7 +581,7 @@ class KFoldRunner:
         if compute_affinity and not query.supports_affinity:
             reason = (
                 "the query has no ligand"
-                if not any(isinstance(entry, LigandSequence) for entry in query.sequences)
+                if not query.has_ligand
                 else "affinity requires one protein chain and one noncovalent ligand"
             )
             logger.warning("%s: disabling affinity because %s.", query.name, reason)

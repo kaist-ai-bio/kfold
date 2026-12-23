@@ -38,6 +38,7 @@ def main(argv=None) -> None:
         datefmt="%y/%m/%d %H:%M:%S",
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("atlasfold.template").disabled = True
     if args.dry_run:
         dry_run(args)
     else:

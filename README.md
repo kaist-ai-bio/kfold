@@ -50,13 +50,14 @@ pip install -e .
 Run predictions from a YAML or JSON query file, or a directory of query files for bulk runs:
 
 ```bash
-kfold --input examples/8and.yaml --out-dir predictions/ --seeds 42
+kfold --input examples/8and.yaml --out-dir predictions/
 ```
 
 See `kfold --help`, the [inference guide](docs/inference.md), or the [Python API guide](docs/python_api.md) for details.
 
 By default, K-Fold prepares apo structures with [AtlasFold](https://github.com/SeonghwanSeo/atlasfold), then runs complex structure prediction.
 You can also [provide apo structures](docs/inference.md#providing-apo-structures) from experiments or other prediction tools (e.g., AlphaFold2).
+Apo generation also supports [templates](docs/inference.md#templates), searched from sequences (`--template-search`) or MSAs, or provided explicitly.
 
 **Efficient inference with multiple seeds:**
 For multi-seed inference, use `--share-apo-seeds` to generate an apo ensemble for each protein entry and reuse it across all inference seeds.
@@ -118,7 +119,7 @@ Members of Team KAIST are listed below (alphabetical order):
 - **Project management:** Hyeongwoo Kim<sup>3,†,‡</sup>
 - **Engineering lead:** Seonghwan Seo<sup>3,†</sup>
 - **K-Fold architecture:** Seokhyun Moon<sup>3,†</sup>, Jun Hyeong Kim<sup>3</sup>, Shinwoo Kim<sup>3</sup>, Minha Park<sup>3</sup>, Jisu Seo<sup>3</sup>, Mingyeong Shin<sup>3</sup>, Wonho Zhung<sup>3</sup>
-- **Affinity head training and inference:** Seokhyun Moon<sup>3,†</sup>, Hyeongwoo Kim<sup>3,†,‡</sup>
+- **Affinity head:** Seokhyun Moon<sup>3,†</sup>, Hyeongwoo Kim<sup>3,†,‡</sup>
 - **Protein structure encoder:** Hyosoon Jang<sup>1,†</sup>, Taewon Kim<sup>1,†</sup>, Hyunjin Seo<sup>1</sup>
 - **RNA sequence encoder:** Dongki Kim<sup>1,†</sup>, Jun Hyeong Kim<sup>1,†</sup>, Jinheon Baek<sup>1</sup>, Jaehyeong Jo<sup>1</sup>
 - **Training data preparation:** Yeongnam Bae<sup>2,†</sup>, Woosung Jeon<sup>2,†</sup>, Joongwon Lee<sup>3,†</sup>, Junyup Lee<sup>2,†</sup>, Yunsu Shin<sup>2,†</sup>, Eugene Choi<sup>2</sup>, Jeong Hun Choi<sup>2</sup>, Hyeongyu Han<sup>2</sup>, Calvin Samuel<sup>2</sup>

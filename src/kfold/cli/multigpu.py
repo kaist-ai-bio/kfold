@@ -93,6 +93,7 @@ def _worker_entry(worker, gpu_id, args, jobs, num_workers):
     )
     logging.getLogger("cli").setLevel(logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("atlasfold.template").disabled = True
     torch.cuda.set_device(gpu_id)
     torch.set_float32_matmul_precision("highest")
     worker(gpu_id, args, jobs)

@@ -137,9 +137,9 @@ class PriorSampler:
         skip_ot_permutation = len(set(prior_uids)) < len(prior_uids)
 
         prior_coords_list: list[np.ndarray] = []
-        for _ in range(num_samples):
+        for sample_index in range(num_samples):
             selected_coords = self._select_prior_coords(
-                struct, prior_candidates, prior_uids, rng
+                struct, prior_candidates, prior_uids, rng, sample_index
             )
             chain_coords_list = self.prepare_chain_coords(struct, selected_coords, rng)
 
@@ -177,6 +177,7 @@ class PriorSampler:
         prior_candidates: dict[int, np.ndarray],
         prior_uids: list[int],
         rng: np.random.Generator,
+        sample_index: int,
     ) -> dict[int, np.ndarray]:
         """Select one prior candidate for each prior rigid group."""
         protein_chains = [chain for chain in struct.chains if chain.is_protein]
@@ -212,7 +213,13 @@ class PriorSampler:
                     "with N > 0."
                 )
 
-            candidate_i = int(rng.integers(first_candidates.shape[0]))
+            # Sample/select one prior for this rigid group.
+            prior_i = (
+                int(rng.integers(first_candidates.shape[0]))
+                if self.train
+                else sample_index % first_candidates.shape[0]
+            )
+
             for chain in chains:
                 candidates = prior_candidates[chain.asym_id]
                 expected_shape = (chain.num_residues, 37, 3)
@@ -226,7 +233,7 @@ class PriorSampler:
                         f"{candidates.shape}; expected ({first_candidates.shape[0]}, "
                         f"{expected_shape[0]}, 37, 3)."
                     )
-                selected[chain.asym_id] = candidates[candidate_i]
+                selected[chain.asym_id] = candidates[prior_i]
 
         return selected
 
