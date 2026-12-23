@@ -41,6 +41,7 @@ from kfold.inference.apo_runner import (
     entry_needs_template_search,
     resolve_entry_templates,
     save_apo_and_prior,
+    search_templates_batch,
 )
 from kfold.inference.query import ProteinPair, ProteinSequence, Query, Template
 
@@ -456,6 +457,29 @@ def _resolve_queued_templates(
     for item in all_items:
         if entry_has_template_work(item.entry, config.template_search):
             unique_items.setdefault(item.source_key, item)
+
+    if searcher is not None:
+        search_queries: list[tuple[str, Path | None]] = []
+        for item in unique_items.values():
+            entry = item.entry
+            if isinstance(entry, ProteinPair):
+                chains = (
+                    (entry.sequence1, entry.templates1, entry.msa1),
+                    (entry.sequence2, entry.templates2, entry.msa2),
+                )
+            else:
+                chains = ((entry.sequence, entry.templates, entry.msa),)
+            for sequence, templates, msa in chains:
+                if templates is None and (msa is not None or config.template_search):
+                    search_queries.append((sequence, msa))
+        if search_queries:
+            start = perf_counter()
+            search_templates_batch(searcher, search_queries)
+            logger.info(
+                "Batch template search complete for %d chain queries in %.2fs.",
+                len(search_queries),
+                perf_counter() - start,
+            )
 
     resolved_by_key: dict[tuple, ChainTemplates | None] = {}
     total = len(unique_items)
