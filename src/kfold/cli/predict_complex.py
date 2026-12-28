@@ -37,7 +37,7 @@ from kfold.inference.query import (
 )
 from kfold.inference.runner import KFoldRunner
 from kfold.model import KFold
-from kfold.steering_config import DEFAULT_STEERING, SteeringConfig
+from kfold.steering import DEFAULT_STEERING, SteeringConfig
 
 logger = logging.getLogger("complex")
 
@@ -85,7 +85,7 @@ def _completed_complex_matches(
             "Use --stage complex --overwrite to rerun with the prepared apos."
         )
     previous_steering = SteeringConfig.from_dict(previous.get("steering", {}))
-    relevant = {"max_parallel_samples", "physical_enabled"}
+    relevant = {"physical_enabled"}
     if steering_config.physical_enabled:
         relevant.update(("physical_weight", "physical_start"))
     if steering_config.physical_enabled or query.constraints:
@@ -126,6 +126,10 @@ def _pending_complex_query(
 def dry_run(args: argparse.Namespace, queries: list[Query]) -> None:
     """Validate saved preparations and count pending inference jobs without writing."""
     steering_config = load_steering_config(args)
+    if steering_config.physical_enabled and args.num_samples < 2:
+        logger.warning(
+            "Physical potential steering requires --num-samples >= 2 for resampling."
+        )
     pending = 0
     for query in queries:
         for seed in args.seeds:

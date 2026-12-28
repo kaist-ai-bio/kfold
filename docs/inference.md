@@ -227,11 +227,10 @@ physical_start: 0.40
 guidance_start: 0.10
 resampling_interval: 3
 tds_gradient_batch_size: 1
-max_parallel_samples: 10
 ```
 
 `pocket` and `contact` `weight`, `gain`, and `cap` control restraint strength and per-step shift clipping; `guidance_start` and `physical_start` set start fractions between 0 and 1; `resampling_interval` sets the step interval for particle resampling.
-Enabling `constraints` computes gradients during diffusion sampling and increases runtime compared with standard inference; increase `tds_gradient_batch_size` to process more samples in parallel if GPU memory allows, or lower `max_parallel_samples` to limit diffusion batch memory.
+Enabling `constraints` computes gradients during diffusion sampling and increases runtime compared with standard inference; increase `tds_gradient_batch_size` to process more samples in parallel if GPU memory allows.
 
 ## Input format
 

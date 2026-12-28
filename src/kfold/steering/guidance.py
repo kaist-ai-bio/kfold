@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
-from kfold.steering_config import DEFAULT_STEERING, GuidanceParameters, SteeringConfig
+from kfold.steering.config import DEFAULT_STEERING, GuidanceParameters, SteeringConfig
 
 _DISTANCE_SCALE = 4.0
 

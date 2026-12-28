@@ -354,6 +354,7 @@ def run(args: argparse.Namespace) -> None:
 
     from huggingface_hub.utils import disable_progress_bars
 
+    from kfold.cli.predict_complex import load_steering_config
     from kfold.cli.predict_complex import run as predict_complex
     from kfold.cli.prepare_apo import run as prepare_apo
 
@@ -379,8 +380,10 @@ def run(args: argparse.Namespace) -> None:
     args.kernel_backend = select_kernel_backend(args.kernel_backend)
     logger.info("Kernel backend: %s.", args.kernel_backend)
 
-    # Load queries
+    # Load queries and validate complex steering settings before running apo preparation.
     queries = _load_queries(args)
+    if args.stage in ("all", "complex"):
+        load_steering_config(args)
 
     # Disable Hugging Face progress bars to avoid cluttering the output.
     disable_progress_bars()

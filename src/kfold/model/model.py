@@ -52,9 +52,8 @@ from kfold.model.modules.apo_repr_mix import (
     ApoRepresentationMixers,
     ApoReprMixConfig,
 )
-from kfold.model.modules.particle_guidance import ParticleGuidance
 from kfold.model.primitives import LayerNorm, Linear, LinearNoBias
-from kfold.steering_config import DEFAULT_STEERING
+from kfold.steering.guidance import ParticleGuidance
 from kfold.utils.config import resolve_config
 from kfold.utils.runtime import select_kernel_backend
 
@@ -341,7 +340,6 @@ class KFold(torch.nn.Module):
         *,
         mode: str = "structure",
         steering: ParticleGuidance | None = None,
-        max_parallel_samples: int = DEFAULT_STEERING.max_parallel_samples,
     ) -> dict[str, dict[str, torch.Tensor]]:
         """Run KFold structure prediction from a fully prepared input.
 
@@ -353,8 +351,6 @@ class KFold(torch.nn.Module):
             Number of recycling cycles in trunk.
         num_steps : int
             Number of diffusion sampling steps.
-        max_parallel_samples : int
-            Maximum number of samples per diffusion forward pass.
         num_samples : int
             Number of diffusion samples.
 
@@ -395,7 +391,6 @@ class KFold(torch.nn.Module):
                 return_traj=return_traj,
                 predict_affinity=predict_affinity,
                 steering=steering,
-                max_parallel_samples=max_parallel_samples,
             )
         elif mode == "affinity_only":
             if steering is not None:
@@ -431,7 +426,6 @@ class KFold(torch.nn.Module):
         return_traj: bool = False,
         predict_affinity: bool = False,
         steering: ParticleGuidance | None = None,
-        max_parallel_samples: int = DEFAULT_STEERING.max_parallel_samples,
     ) -> dict[str, dict[str, torch.Tensor]]:
         """Predict structures and confidence, optionally with affinity.
 
@@ -443,8 +437,6 @@ class KFold(torch.nn.Module):
             Number of recycling cycles in trunk.
         num_steps : int
             Number of diffusion sampling steps.
-        max_parallel_samples : int
-            Maximum number of samples per diffusion forward pass.
         num_samples : int
             Number of diffusion samples.
         return_embeddings : bool, optional
@@ -511,7 +503,7 @@ class KFold(torch.nn.Module):
                 z,
                 num_steps,
                 num_samples,
-                chunk_size=max_parallel_samples,
+                chunk_size=10,
                 return_traj=return_traj,
                 steering=steering,
             )

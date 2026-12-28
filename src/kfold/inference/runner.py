@@ -45,7 +45,7 @@ from kfold.inference.data_pipeline import InferenceInput, InputDataPipeline
 from kfold.inference.query import ProteinPair, ProteinSequence, Query
 from kfold.inference.steering import bind_steering
 from kfold.model import KFold
-from kfold.steering_config import DEFAULT_STEERING, SteeringConfig
+from kfold.steering import DEFAULT_STEERING, SteeringConfig
 from kfold.utils import confidence_metrics
 
 ASSETS_REPO_ID = "kaist-ai-bio/kfold-assets"
@@ -595,6 +595,13 @@ class KFoldRunner:
             logger.warning("%s: disabling affinity because %s.", query.name, reason)
             compute_affinity = False
 
+        if self.steering_config.physical_enabled and num_samples < 2:
+            logger.warning(
+                "%s: physical potential steering requires num_samples >= 2 for "
+                "resampling.",
+                query.name,
+            )
+
         steering_enabled = (
             bool(query.constraints) or self.steering_config.physical_enabled
         )
@@ -623,7 +630,6 @@ class KFoldRunner:
                 return_distogram=return_distogram,
                 return_traj=return_trajectory,
                 steering=steering,
-                max_parallel_samples=self.steering_config.max_parallel_samples,
             )
 
         # Remove coordinate padding and transfer predictions to CPU arrays.

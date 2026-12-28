@@ -1,3 +1,6 @@
+# Copyright 2026 Korea Advanced Institute of Science and Technology (KAIST)
+# SPDX-License-Identifier: Apache-2.0
+
 """Local rigid-body correction for Contact restraints after ECSI sampling."""
 
 from __future__ import annotations
@@ -11,7 +14,7 @@ from torch.nn.functional import normalize
 
 if TYPE_CHECKING:
     from kfold.data.types.structure import RefStructure
-    from kfold.model.modules.particle_guidance import DistanceBound
+    from kfold.steering.guidance import DistanceBound
 
 
 # Acceptance thresholds (Å) and objective weights.

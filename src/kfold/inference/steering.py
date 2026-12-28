@@ -18,10 +18,10 @@ import torch
 
 from kfold.inference.data_pipeline import InferenceInput
 from kfold.inference.query import ContactConstraint, TokenSelector
-from kfold.inference.steering_terminal import make_terminal_correction
-from kfold.inference.steering_vdw import make_vdw_overlap
-from kfold.model.modules.particle_guidance import DistanceBound, ParticleGuidance
-from kfold.steering_config import DEFAULT_STEERING, SteeringConfig
+from kfold.steering import DEFAULT_STEERING, SteeringConfig
+from kfold.steering.guidance import DistanceBound, ParticleGuidance
+from kfold.steering.terminal import make_terminal_correction
+from kfold.steering.vdw import make_vdw_overlap
 
 
 def bind_steering(

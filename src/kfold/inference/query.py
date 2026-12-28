@@ -34,6 +34,8 @@ RESIDUE_CODES = {
     C.ChainType.DNA: C.residue.DNA_ONE_TO_THREE,
 }
 
+TokenSelector = tuple[str, int | str]
+
 
 def _check_fields(data: dict, required: set[str], optional: set[str]) -> None:
     """Reject malformed mappings, unknown fields, missing fields, and explicit nulls."""
@@ -65,6 +67,34 @@ def _validate_ids(ids: list[str]) -> None:
 def _validate_ccd(code: str) -> None:
     if not isinstance(code, str) or not re.fullmatch(r"[A-Z0-9]+", code):
         raise ValueError(f"Invalid CCD code: {code!r}. Use uppercase letters and digits.")
+
+
+def _is_single_line_path(path: object) -> bool:
+    return (
+        isinstance(path, str)
+        and bool(path.strip())
+        and "\n" not in path
+        and "\r" not in path
+    )
+
+
+def _validate_selector(selector: TokenSelector) -> None:
+    if not isinstance(selector, tuple) or len(selector) != 2:
+        raise ValueError(
+            "A constraint token must be [chain_id, residue_index or atom_name]."
+        )
+    chain, position = selector
+    _validate_ids([chain])
+    if type(position) is int and position > 0:
+        return
+    if isinstance(position, str) and position and not any(c.isspace() for c in position):
+        return
+    raise ValueError("Use a positive 1-based residue index or a ligand atom name.")
+
+
+def _validate_distance(distance: float) -> None:
+    if type(distance) not in (int, float) or not 4.0 <= distance <= 20.0:
+        raise ValueError("Constraint max_distance must be a number between 4 and 20 Å.")
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -340,13 +370,69 @@ class ProteinPair:
 Sequence = ProteinSequence | DNASequence | RNASequence | LigandSequence | ProteinPair
 
 
-def _is_single_line_path(path: object) -> bool:
-    return (
-        isinstance(path, str)
-        and bool(path.strip())
-        and "\n" not in path
-        and "\r" not in path
-    )
+@dataclasses.dataclass(kw_only=True)
+class Bond:
+    atom1: tuple[str, int, str]  # chain ID, 1-based residue index, atom name
+    atom2: tuple[str, int, str]
+
+    def __post_init__(self) -> None:
+        for atom in (self.atom1, self.atom2):
+            if not isinstance(atom, tuple) or len(atom) != 3:
+                raise ValueError(
+                    "Bond atoms must be (chain_id, residue_index, atom_name) tuples."
+                )
+            chain_id, residue_index, atom_name = atom
+            _validate_ids([chain_id])
+            if type(residue_index) is not int or residue_index < 1:
+                raise ValueError(
+                    "Bond residue index must be a positive, 1-based integer."
+                )
+            if (
+                not isinstance(atom_name, str)
+                or not atom_name
+                or any(char.isspace() for char in atom_name)
+            ):
+                raise ValueError(
+                    "Bond atom name must be a non-empty string without whitespace."
+                )
+        if self.atom1 == self.atom2:
+            raise ValueError("A bond must connect two different atoms.")
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PocketConstraint:
+    binder: str
+    sites: tuple[TokenSelector, ...]
+    max_distance: float = 6.0
+
+    def __post_init__(self) -> None:
+        _validate_ids([self.binder])
+        _validate_distance(self.max_distance)
+        if not isinstance(self.sites, tuple) or not self.sites:
+            raise ValueError("A pocket requires at least one site.")
+        for site in self.sites:
+            _validate_selector(site)
+            if site[0] == self.binder:
+                raise ValueError(
+                    "A pocket site must be on a chain other than its binder."
+                )
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ContactConstraint:
+    token1: TokenSelector
+    token2: TokenSelector
+    max_distance: float = 5.0
+
+    def __post_init__(self) -> None:
+        _validate_selector(self.token1)
+        _validate_selector(self.token2)
+        _validate_distance(self.max_distance)
+        if self.token1 == self.token2:
+            raise ValueError("A Contact must connect two different tokens.")
+
+
+Constraint = PocketConstraint | ContactConstraint
 
 
 def _parse_sequence(entry: dict, base_dir: Path) -> Sequence:
@@ -447,93 +533,6 @@ def _parse_sequence(entry: dict, base_dir: Path) -> Sequence:
     return cls(**fields)
 
 
-@dataclasses.dataclass(kw_only=True)
-class Bond:
-    atom1: tuple[str, int, str]  # chain ID, 1-based residue index, atom name
-    atom2: tuple[str, int, str]
-
-    def __post_init__(self) -> None:
-        for atom in (self.atom1, self.atom2):
-            if not isinstance(atom, tuple) or len(atom) != 3:
-                raise ValueError(
-                    "Bond atoms must be (chain_id, residue_index, atom_name) tuples."
-                )
-            chain_id, residue_index, atom_name = atom
-            _validate_ids([chain_id])
-            if type(residue_index) is not int or residue_index < 1:
-                raise ValueError(
-                    "Bond residue index must be a positive, 1-based integer."
-                )
-            if (
-                not isinstance(atom_name, str)
-                or not atom_name
-                or any(char.isspace() for char in atom_name)
-            ):
-                raise ValueError(
-                    "Bond atom name must be a non-empty string without whitespace."
-                )
-        if self.atom1 == self.atom2:
-            raise ValueError("A bond must connect two different atoms.")
-
-
-TokenSelector = tuple[str, int | str]
-
-
-def _validate_selector(selector: TokenSelector) -> None:
-    if not isinstance(selector, tuple) or len(selector) != 2:
-        raise ValueError(
-            "A constraint token must be [chain_id, residue_index or atom_name]."
-        )
-    chain, position = selector
-    _validate_ids([chain])
-    if type(position) is int and position > 0:
-        return
-    if isinstance(position, str) and position and not any(c.isspace() for c in position):
-        return
-    raise ValueError("Use a positive 1-based residue index or a ligand atom name.")
-
-
-def _validate_distance(distance: float) -> None:
-    if type(distance) not in (int, float) or not 4.0 <= distance <= 20.0:
-        raise ValueError("Constraint max_distance must be a number between 4 and 20 Å.")
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class PocketConstraint:
-    binder: str
-    sites: tuple[TokenSelector, ...]
-    max_distance: float = 6.0
-
-    def __post_init__(self) -> None:
-        _validate_ids([self.binder])
-        _validate_distance(self.max_distance)
-        if not isinstance(self.sites, tuple) or not self.sites:
-            raise ValueError("A pocket requires at least one site.")
-        for site in self.sites:
-            _validate_selector(site)
-            if site[0] == self.binder:
-                raise ValueError(
-                    "A pocket site must be on a chain other than its binder."
-                )
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class ContactConstraint:
-    token1: TokenSelector
-    token2: TokenSelector
-    max_distance: float = 5.0
-
-    def __post_init__(self) -> None:
-        _validate_selector(self.token1)
-        _validate_selector(self.token2)
-        _validate_distance(self.max_distance)
-        if self.token1 == self.token2:
-            raise ValueError("A Contact must connect two different tokens.")
-
-
-Constraint = PocketConstraint | ContactConstraint
-
-
 def parse_constraints(data: object) -> list[Constraint]:
     """Parse serialized query restraints into a canonical representation."""
     if not isinstance(data, list):
@@ -554,15 +553,11 @@ def parse_constraints(data: object) -> list[Constraint]:
                 raise ValueError("Each constraint must contain 'pocket' or 'contacts'.")
             kind, fields = next(iter(entry.items()))
             if kind == "pocket":
-                _check_fields(fields, {"binder", "sites"}, {"max_distance", "force"})
+                _check_fields(fields, {"binder", "sites"}, {"max_distance"})
                 sites = fields["sites"]
                 if not isinstance(sites, list):
                     raise ValueError("'pocket.sites' must be a list of tokens.")
                 values = {**fields, "sites": tuple(selector(site) for site in sites)}
-                if values.pop("force", True) is not True:
-                    raise ValueError(
-                        "Use force: true or omit force to apply a constraint."
-                    )
                 constraints.append(PocketConstraint(**values))
             else:
                 if not isinstance(fields, list):
@@ -589,38 +584,6 @@ class Query:
     sequences: list[Sequence]
     bonds: list[Bond] = dataclasses.field(default_factory=list)
     constraints: list[Constraint] = dataclasses.field(default_factory=list)
-
-    def validate_ccd_codes(self, valid_codes: Set[str]) -> None:
-        """Check that explicit ligand and modification codes exist in the CCD.
-
-        Parameters
-        ----------
-        valid_codes : Set[str]
-            Component codes available in the chemical component dictionary.
-
-        Raises
-        ------
-        ValueError
-            An explicit component code is absent from the CCD.
-        """
-        ccd_codes = set()
-        for entry in self.sequences:
-            if isinstance(entry, PolymerSequence):
-                ccd_codes.update(modification.ccd for modification in entry.modifications)
-            elif isinstance(entry, LigandSequence) and entry.ccd is not None:
-                ccd_codes.update(entry.ccd)
-            elif isinstance(entry, ProteinPair):
-                ccd_codes.update(
-                    modification.ccd for modification in entry.modifications1
-                )
-                ccd_codes.update(
-                    modification.ccd for modification in entry.modifications2
-                )
-        if not ccd_codes.issubset(valid_codes):
-            missing = ccd_codes - valid_codes
-            raise ValueError(
-                f"Query {self.name}: {', '.join(sorted(missing))} are missing from CCD."
-            )
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not re.fullmatch(
@@ -698,6 +661,38 @@ class Query:
                     raise ValueError(
                         f"Expected a 1-based residue index in 1–{length} for {chain!r}."
                     )
+
+    def validate_ccd_codes(self, valid_codes: Set[str]) -> None:
+        """Check that explicit ligand and modification codes exist in the CCD.
+
+        Parameters
+        ----------
+        valid_codes : Set[str]
+            Component codes available in the chemical component dictionary.
+
+        Raises
+        ------
+        ValueError
+            An explicit component code is absent from the CCD.
+        """
+        ccd_codes = set()
+        for entry in self.sequences:
+            if isinstance(entry, PolymerSequence):
+                ccd_codes.update(modification.ccd for modification in entry.modifications)
+            elif isinstance(entry, LigandSequence) and entry.ccd is not None:
+                ccd_codes.update(entry.ccd)
+            elif isinstance(entry, ProteinPair):
+                ccd_codes.update(
+                    modification.ccd for modification in entry.modifications1
+                )
+                ccd_codes.update(
+                    modification.ccd for modification in entry.modifications2
+                )
+        if not ccd_codes.issubset(valid_codes):
+            missing = ccd_codes - valid_codes
+            raise ValueError(
+                f"Query {self.name}: {', '.join(sorted(missing))} are missing from CCD."
+            )
 
     @property
     def supports_affinity(self) -> bool:

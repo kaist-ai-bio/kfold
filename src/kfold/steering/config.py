@@ -35,28 +35,21 @@ class SteeringConfig:
     guidance_start: float = 0.10
     resampling_interval: int = 3
     tds_gradient_batch_size: int = 1
-    max_parallel_samples: int = 10
 
     def __post_init__(self) -> None:
         if type(self.use_potentials) is not bool:
-            raise ValueError("steering.use_potentials must be a boolean.")
+            raise ValueError("use_potentials must be a boolean.")
         for key in ("physical_start", "guidance_start"):
             value = getattr(self, key)
             if type(value) not in (int, float) or not 0 <= value <= 1:
-                raise ValueError(f"steering.{key} must be between 0 and 1.")
-        for key in (
-            "resampling_interval",
-            "tds_gradient_batch_size",
-            "max_parallel_samples",
-        ):
+                raise ValueError(f"{key} must be between 0 and 1.")
+        for key in ("resampling_interval", "tds_gradient_batch_size"):
             value = getattr(self, key)
             if type(value) is not int or value < 1:
-                raise ValueError(f"steering.{key} must be a positive integer.")
+                raise ValueError(f"{key} must be a positive integer.")
         weight = self.physical_weight
         if type(weight) not in (int, float) or not 0 <= weight <= float_info.max:
-            raise ValueError(
-                "steering.physical_weight must be a finite non-negative number."
-            )
+            raise ValueError("physical_weight must be a finite non-negative number.")
 
     @property
     def physical_enabled(self) -> bool:
@@ -100,13 +93,11 @@ class SteeringConfig:
                 settings[key] = value
                 continue
             if not isinstance(value, dict) or any(not isinstance(k, str) for k in value):
-                raise ValueError(f"steering.{key} must be a mapping with string keys.")
+                raise ValueError(f"{key} must be a mapping with string keys.")
             if unknown := value.keys() - {"weight", "gain", "cap"}:
-                raise ValueError(f"Unknown steering.{key} settings: {sorted(unknown)}.")
+                raise ValueError(f"Unknown {key} settings: {sorted(unknown)}.")
             if any(v is None for v in value.values()):
-                raise ValueError(
-                    f"Omit optional steering.{key} settings instead of setting null."
-                )
+                raise ValueError(f"Omit optional {key} settings instead of setting null.")
             settings[key] = replace(getattr(DEFAULT_STEERING, key), **value)
         return cls(**settings)
 
