@@ -142,6 +142,8 @@ The default `--stage all` prepares apos and predicts complexes.
 | `--num-samples` | `5` | Complex predictions per query/seed. |
 | `--num-recycles` | `10` / `3` | Model recycling iterations. `10` for folding, including `--affinity`; `3` for affinity-only prediction. |
 | `--num-steps` | `100` | Diffusion steps. |
+| `--steering-config` | Built-in defaults | YAML settings for [inference steering](#steering-configuration). |
+| `--use-potentials` | Off | Enable interchain steric clash potential during sampling (requires `--num-samples >= 2`). |
 | `--kernel` | `auto` | Backend for K-Fold and AtlasFold apo preparation: `auto`, `triton`, `cuequiv`, or `torch`; `auto` prefers Triton, then cuEquivariance, then PyTorch. |
 | `--gpu-ids` | `0` | Unique non-negative visible CUDA device IDs. |
 | `--disable-struct-encoder` | Off | Disable the protein structure encoder to save memory. |
@@ -195,6 +197,41 @@ template_search_cpus: 8
 `max_tokens_per_batch` controls the trade-off between throughput and memory use ([see AtlasFold](https://github.com/SeonghwanSeo/atlasfold/tree/main#performance-and-gpu-memory)).
 `num_steps: dynamic` uses 50 diffusion steps up to 512 total residues and 100 steps for longer targets.
 Command-line flags (`--template-search`, `--template-dir`, `--max-template-date`, `--template-search-cpus`) override the corresponding YAML values.
+
+### Steering configuration
+
+Inference steering supports binding pocket and pairwise contact [constraints](#constraints), which activate automatically when `constraints` are present in a query.
+Add `--use-potentials` (with `--num-samples >= 2`) to penalize interchain steric clashes during resampling, with or without constraints.
+
+```bash
+kfold --input examples/8and.yaml --out-dir predictions/physical/ --use-potentials
+kfold --input examples/steering.yaml --out-dir predictions/steering/ --use-potentials
+```
+
+The built-in defaults are recommended for most runs.
+Use `--steering-config configs/steering.yaml` to customize steering parameters (see [steering.yaml](../configs/steering.yaml)).
+Omitted fields retain their defaults, and `--use-potentials` overrides `use_potentials: true`.
+
+```yaml
+pocket:
+  weight: 64.0
+  gain: 1.0
+  cap: 4.0
+contact:
+  weight: 16.0
+  gain: 2.0
+  cap: 8.0
+use_potentials: false
+physical_weight: 0.08
+physical_start: 0.40
+guidance_start: 0.10
+resampling_interval: 3
+tds_gradient_batch_size: 1
+max_parallel_samples: 10
+```
+
+`pocket` and `contact` `weight`, `gain`, and `cap` control restraint strength and per-step shift clipping; `guidance_start` and `physical_start` set start fractions between 0 and 1; `resampling_interval` sets the step interval for particle resampling.
+Enabling `constraints` computes gradients during diffusion sampling and increases runtime compared with standard inference; increase `tds_gradient_batch_size` to process more samples in parallel if GPU memory allows, or lower `max_parallel_samples` to limit diffusion batch memory.
 
 ## Input format
 
@@ -317,6 +354,43 @@ bonds:
 This connects atom `NZ` of chain A residue 20 to atom `C08` of chain C residue 1.
 The chains, residues, and atom names must exist in the query's prepared structure.
 Self-bonds and duplicate bonds are rejected.
+
+### Constraints
+
+Add an optional top-level `constraints` list to guide predictions toward specified binding pockets or pairwise contacts.
+Steering activates automatically whenever `constraints` are provided; see [steering configuration](#steering-configuration) for optional tuning and `--use-potentials`.
+
+Add one `pocket` item per pocket and list pairwise contacts under `contacts`:
+
+```yaml
+# The query defines chains A, B, C, and D.
+constraints:
+  - pocket:
+      binder: B
+      sites: [[A, 12], [A, 13], [A, 14]]
+      max_distance: 8.0
+  - pocket:
+      binder: D
+      sites: [[C, 15], [C, 16]]  # max_distance defaults to 6.0 Å.
+  - contacts:
+      - [[A, 13], [B, 5], 5.0]
+      - [[A, 14], [B, 6]]  # Defaults to 5.0 Å.
+```
+
+| Field | Description |
+| --- | --- |
+| `pocket.binder` | Query chain ID of the partner that should occupy the pocket. |
+| `pocket.sites` | Non-empty list of sites defining the pocket; each site is compared against the nearest binder heavy atom. |
+| `pocket.max_distance` | Upper distance bound in Å, from 4 to 20 (default: 6.0). |
+| `contacts` | List of `[site1, site2]` pairs with an optional third distance bound in Å, from 4 to 20 (default: 5.0), applied to the closest heavy-atom pair. |
+
+A polymer site is `[chain_id, residue_index]` with 1-based indexing in the query sequence.
+For a single-component ligand, use `[chain_id, atom_name]` with the atom name in the prepared ligand.
+See [steering.yaml](../examples/steering.yaml) for a complete example query:
+
+```bash
+kfold --input examples/steering.yaml --out-dir predictions/
+```
 
 ## Apo structures
 

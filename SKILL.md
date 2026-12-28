@@ -69,6 +69,7 @@ Use the default settings for most systems and preserve explicit user settings.
 For additional compute, generally increase seeds; structure prediction usually does not need more than 10 recycles.
 For external structures and ensembles, follow [providing apo structures](docs/inference.md#providing-apo-structures).
 For template-guided apo generation, pass `--template-search` (or set `msa` / `templates` in the query); see [templates](docs/inference.md#templates).
+For binding pocket or contact restraints, add `constraints` to the query; pass `--use-potentials` (with `--num-samples >= 2`) to reduce interchain steric clashes, and optionally `--steering-config` to override defaults (see [constraints](docs/inference.md#constraints) and [steering configuration](docs/inference.md#steering-configuration)).
 For Fab–antigen prediction, use a [protein pair](docs/inference.md#protein-pairs) for AtlasFold to prepare the heavy/light chains together, and specify the antigen separately.
 Use `--gpu-ids` for visible CUDA device IDs, accounting for CUDA_VISIBLE_DEVICES.
 Multiple CLI GPUs distribute query/seed jobs across separate worker processes.

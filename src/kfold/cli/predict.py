@@ -131,6 +131,17 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default=100,
         help="Number of diffusion steps (default: 100).",
     )
+    # Inference steering settings.
+    parser.add_argument(
+        "--steering-config",
+        type=Path,
+        help="YAML settings for inference steering.",
+    )
+    parser.add_argument(
+        "--use-potentials",
+        action="store_true",
+        help="Enable interchain VDW reweighting during sampling (default: off).",
+    )
     # Model selection, devices, components, and cache.
     parser.add_argument(
         "--model-path",
