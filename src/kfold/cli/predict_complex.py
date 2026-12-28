@@ -91,7 +91,7 @@ def _completed_complex_matches(
     if steering_config.physical_enabled or query.constraints:
         relevant.add("resampling_interval")
     if query.constraints:
-        relevant.update(("guidance_start", "tds_gradient_batch_size"))
+        relevant.add("guidance_start")
         for constraint in query.constraints:
             relevant.add(
                 "contact" if isinstance(constraint, ContactConstraint) else "pocket"

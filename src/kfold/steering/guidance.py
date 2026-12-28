@@ -6,6 +6,7 @@
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 from torch import Tensor
@@ -42,6 +43,11 @@ class DistanceBound:
         return (distance - self.max_distance).clamp_min(0)
 
 
+@lru_cache(maxsize=128)
+def _index_tensor(indices: tuple[int, ...], device: torch.device) -> Tensor:
+    return torch.tensor(indices, dtype=torch.long, device=device)
+
+
 def _distance_energy(
     coords: Tensor, bounds: tuple[DistanceBound, ...], *, pocket: bool
 ) -> Tensor:
@@ -49,8 +55,8 @@ def _distance_energy(
     coords = coords.float()
     energy = coords.new_zeros(coords.shape[:-2])
     for bound in bounds:
-        left = coords.index_select(-2, torch.tensor(bound.left, device=coords.device))
-        right = coords.index_select(-2, torch.tensor(bound.right, device=coords.device))
+        left = coords.index_select(-2, _index_tensor(bound.left, coords.device))
+        right = coords.index_select(-2, _index_tensor(bound.right, coords.device))
         # Keep the group distance matrix out of the autograd graph.
         with torch.no_grad():
             squared = (
@@ -137,16 +143,31 @@ class ParticleGuidance:
 
     def proposal_scores(self, prediction: Tensor, noisy: Tensor) -> tuple[Tensor, ...]:
         if self.pocket_only:
-            return torch.autograd.grad(self._pocket_log_reward(prediction).sum(), noisy)
-        (contact_score,) = torch.autograd.grad(
-            self._contact_log_reward(prediction).sum(),
-            noisy,
-            retain_graph=bool(self.pocket_bounds),
-        )
+            pocket_reward = self._pocket_log_reward(prediction)
+            if not pocket_reward.any():
+                return (torch.zeros_like(noisy),)
+            return torch.autograd.grad(pocket_reward.sum(), noisy)
+
+        contact_reward = self._contact_log_reward(prediction)
+        has_contact_grad = bool(contact_reward.any())
         if not self.pocket_bounds:
-            return (contact_score,)
-        (pocket_score,) = torch.autograd.grad(
-            self._pocket_log_reward(prediction).sum(), noisy
+            if not has_contact_grad:
+                return (torch.zeros_like(noisy),)
+            return torch.autograd.grad(contact_reward.sum(), noisy)
+
+        pocket_reward = self._pocket_log_reward(prediction)
+        has_pocket_grad = bool(pocket_reward.any())
+        contact_score = (
+            torch.autograd.grad(
+                contact_reward.sum(), noisy, retain_graph=has_pocket_grad
+            )[0]
+            if has_contact_grad
+            else torch.zeros_like(noisy)
+        )
+        pocket_score = (
+            torch.autograd.grad(pocket_reward.sum(), noisy)[0]
+            if has_pocket_grad
+            else torch.zeros_like(noisy)
         )
         return contact_score, pocket_score
 

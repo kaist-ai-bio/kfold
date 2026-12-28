@@ -34,7 +34,6 @@ class SteeringConfig:
     physical_start: float = 0.40
     guidance_start: float = 0.10
     resampling_interval: int = 3
-    tds_gradient_batch_size: int = 1
 
     def __post_init__(self) -> None:
         if type(self.use_potentials) is not bool:
@@ -43,10 +42,8 @@ class SteeringConfig:
             value = getattr(self, key)
             if type(value) not in (int, float) or not 0 <= value <= 1:
                 raise ValueError(f"{key} must be between 0 and 1.")
-        for key in ("resampling_interval", "tds_gradient_batch_size"):
-            value = getattr(self, key)
-            if type(value) is not int or value < 1:
-                raise ValueError(f"{key} must be a positive integer.")
+        if type(self.resampling_interval) is not int or self.resampling_interval < 1:
+            raise ValueError("resampling_interval must be a positive integer.")
         weight = self.physical_weight
         if type(weight) not in (int, float) or not 0 <= weight <= float_info.max:
             raise ValueError("physical_weight must be a finite non-negative number.")

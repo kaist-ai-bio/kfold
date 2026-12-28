@@ -97,11 +97,9 @@ def sample_steered(
                 ), None
 
         estimates, scores = [], []
+        batch_size = x_t.shape[1] if chunk_size is None else chunk_size
         with torch.inference_mode(False), torch.enable_grad():
             s = _autograd_input(s)
-            batch_size = steering.config.tds_gradient_batch_size
-            if chunk_size is not None:
-                batch_size = min(batch_size, chunk_size)
             for particle, prior in zip(
                 x_t.split(batch_size, dim=1),
                 x_T.split(batch_size, dim=1),
@@ -174,9 +172,9 @@ def sample_steered(
 
         noise_transform = None
         if observe:
-            particles.observe(x_0_hat, progress=progress)
             interval = steering.config.resampling_interval
             if step_idx % interval == 0 and step_idx + 1 < num_steps:
+                particles.observe(x_0_hat, progress=progress)
                 parents = particles.resample()
                 if parents is not None:
                     x_noisy = select_particles(x_noisy, parents)
