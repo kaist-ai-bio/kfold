@@ -21,6 +21,7 @@ Models the transition from source (apo) to target (holo) conformations.
 
 import dataclasses
 import math
+from collections.abc import Callable
 from typing import Literal, TypeVar
 
 import numpy as np
@@ -28,6 +29,8 @@ import torch
 
 from kfold.data.types.model_input import FoldingInput
 from kfold.model.primitives.utils import expand_dim
+from kfold.steering.guidance import ParticleGuidance
+from kfold.steering.sampler import sample_steered
 from kfold.utils.config import configurable
 from kfold.utils.geometry.random_augment import (
     CenterRandomAugmentation,
@@ -474,12 +477,16 @@ class KFoldECSI:
         num_samples: int = 1,
         chunk_size: int | None = None,
         return_traj: bool = False,
+        *,
+        steering: ParticleGuidance | None = None,
     ) -> dict[str, torch.Tensor]:
         r"""Sample structures via ECSI sampling.
 
         Applies forward-pinned churn and Euler-Maruyama ECSI SDE updates, then
         switches to SI ODE at sde_end_time. The eta parameter controls
         SDE stochasticity.
+
+        Supplying steering enables stochastic guidance and particle resampling.
 
         The high-time sampling SDE is:
         dX_t = b(t, X_t, x_T) dt + \sqrt{2\epsilon_t} dW_t
@@ -490,6 +497,20 @@ class KFoldECSI:
         \hat{z}_t = (x_t - \alpha_t \hat{x}_0 - \beta_t x_T) / \gamma_t
         \epsilon_t = \eta (\gamma_t \dot{\gamma}_t + 1/\alpha_t \gamma_t^2)
         """
+        if steering is not None:
+            return sample_steered(
+                self,
+                f_input,
+                s_inputs,
+                z,
+                steering,
+                align_fn=custom_rigid_align,
+                num_steps=num_steps,
+                num_samples=num_samples,
+                chunk_size=chunk_size,
+                return_traj=return_traj,
+            )
+
         model = self.score_model
 
         # Get the exact production schedule (from t_max toward t_min).
@@ -741,6 +762,8 @@ class KFoldECSI:
         t_next: float,
         mode: Literal["ode", "sde"] = "ode",
         equation: Literal["si", "ecsi"] = "si",
+        *,
+        noise_transform: Callable[[torch.Tensor, float], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Apply one SI or ECSI update using the specified ODE or SDE mode.
 
@@ -762,6 +785,8 @@ class KFoldECSI:
             Update mode. Defaults to ODE.
         equation : {"si", "ecsi"}, optional
             Equation for the update. Defaults to SI.
+        noise_transform : Callable, optional
+            Transform the standard Gaussian in a stochastic update.
         """
         if mode not in {"ode", "sde"}:
             raise ValueError(f"Unknown sampler mode: {mode!r}.")
@@ -804,7 +829,10 @@ class KFoldECSI:
 
             # Euler-Maruyama update with decreasing time.
             dt = t - t_next
-            return x_t - self.step_scale * drift * dt + _sqrt(2 * eps * dt) * noise
+            std = _sqrt(2 * eps * dt)
+            if noise_transform is not None:
+                noise = noise_transform(noise, std)
+            return x_t - self.step_scale * drift * dt + std * noise
 
     # ============================================================
     # For training

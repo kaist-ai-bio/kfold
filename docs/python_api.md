@@ -47,6 +47,7 @@ For multiple protein-pair copies, `id1` and `id2` must have the same length and 
 Provided `apo` and `prior` values must be lists of absolute `pathlib.Path` objects pointing to existing files; `msa` (`msa1`/`msa2`) and `Template.path` take a single absolute `pathlib.Path`.
 Templates use `Template(path=Path(...).resolve(), chain_id=..., query_indices=..., template_indices=...)`.
 Modifications use `Modification(index=4, ccd="SEP")`; bonds use `Bond(atom1=("A", 20, "NZ"), atom2=("C", 1, "C08"))`.
+Constraints use `PocketConstraint(binder="B", sites=(("A", 12), ("A", 13)), max_distance=6.0)` and `ContactConstraint(token1=("A", 13), token2=("B", 5), max_distance=5.0)`.
 
 ## Options
 
@@ -82,6 +83,7 @@ See the [inference options](inference.md#command-line-options) for the quality, 
 | `model` | Required | Loaded `KFold` model on CUDA. |
 | `ccd` | `None` | Custom `CCD` object; loads the release CCD when omitted. |
 | `apo_config` | `None` | `ApoConfig` for apo generation; same defaults as the CLI. |
+| `steering_config` | `None` | `SteeringConfig` for inference steering; same defaults as the CLI. |
 | `cache_dir` | `None` | Download cache for CCD and AtlasFold assets. |
 | `share_atlaslm` | `True` | Reuse K-Fold's AtlasLM; otherwise load one for AtlasFold. |
 | `verbose` | `True` | Emit INFO logs for initialization and prediction stages. |

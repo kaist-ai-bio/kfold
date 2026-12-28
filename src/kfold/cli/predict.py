@@ -131,6 +131,17 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default=100,
         help="Number of diffusion steps (default: 100).",
     )
+    # Inference steering settings.
+    parser.add_argument(
+        "--steering-config",
+        type=Path,
+        help="YAML settings for inference steering.",
+    )
+    parser.add_argument(
+        "--use-potentials",
+        action="store_true",
+        help="Enable interchain VDW reweighting during sampling (default: off).",
+    )
     # Model selection, devices, components, and cache.
     parser.add_argument(
         "--model-path",
@@ -343,6 +354,7 @@ def run(args: argparse.Namespace) -> None:
 
     from huggingface_hub.utils import disable_progress_bars
 
+    from kfold.cli.predict_complex import load_steering_config
     from kfold.cli.predict_complex import run as predict_complex
     from kfold.cli.prepare_apo import run as prepare_apo
 
@@ -368,8 +380,10 @@ def run(args: argparse.Namespace) -> None:
     args.kernel_backend = select_kernel_backend(args.kernel_backend)
     logger.info("Kernel backend: %s.", args.kernel_backend)
 
-    # Load queries
+    # Load queries and validate complex steering settings before running apo preparation.
     queries = _load_queries(args)
+    if args.stage in ("all", "complex"):
+        load_steering_config(args)
 
     # Disable Hugging Face progress bars to avoid cluttering the output.
     disable_progress_bars()

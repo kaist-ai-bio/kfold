@@ -1,0 +1,17 @@
+# Default inference steering settings for --steering-config.
+pocket:
+  weight: 64.0
+  gain: 1.0
+  cap: 4.0
+contact:
+  weight: 16.0
+  gain: 2.0
+  cap: 8.0
+
+# Interchain van der Waals overlap (FKS).
+use_potentials: false
+physical_weight: 0.08
+physical_start: 0.40 # Fraction of sampling steps completed.
+
+guidance_start: 0.10 # Pocket and Contact (TDS).
+resampling_interval: 3 # Shared by TDS and FKS.

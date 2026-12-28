@@ -59,6 +59,10 @@ By default, K-Fold prepares apo structures with [AtlasFold](https://github.com/S
 You can also [provide apo structures](docs/inference.md#providing-apo-structures) from experiments or other prediction tools (e.g., AlphaFold2).
 Apo generation also supports [templates](docs/inference.md#templates), searched from sequences (`--template-search`) or MSAs, or provided explicitly.
 
+**Inference steering:**
+Guide complex prediction with binding pocket or pairwise contact [constraints](docs/inference.md#constraints).
+Add `--use-potentials` to reduce steric clashes between chains, with or without constraints; see [steering configuration](docs/inference.md#steering-configuration) for optional tuning.
+
 **Efficient inference with multiple seeds:**
 For multi-seed inference, use `--share-apo-seeds` to generate an apo ensemble for each protein entry and reuse it across all inference seeds.
 This is particularly useful for relatively rigid apo structures or runs with many inference seeds; see [automatic apo generation](docs/inference.md#automatic-generation).

@@ -43,7 +43,9 @@ from kfold.inference.apo_runner import (
 )
 from kfold.inference.data_pipeline import InferenceInput, InputDataPipeline
 from kfold.inference.query import ProteinPair, ProteinSequence, Query
+from kfold.inference.steering import bind_steering
 from kfold.model import KFold
+from kfold.steering import DEFAULT_STEERING, SteeringConfig
 from kfold.utils import confidence_metrics
 
 ASSETS_REPO_ID = "kaist-ai-bio/kfold-assets"
@@ -206,6 +208,7 @@ class KFoldRunner:
         *,
         ccd: CCD | None = None,
         apo_config: ApoConfig | None = None,
+        steering_config: SteeringConfig | None = None,
         cache_dir: str | Path | None = None,
         share_atlaslm: bool = True,
         verbose: bool = True,
@@ -220,6 +223,8 @@ class KFoldRunner:
             Chemical component dictionary. If omitted, load the release CCD.
         apo_config : ApoConfig | None
             Settings for automatic apo generation. Uses defaults when omitted.
+        steering_config : SteeringConfig | None
+            Settings for inference steering. Uses defaults when omitted.
         share_atlaslm : bool
             Reuse KFold's AtlasLM for apo sampling. If false, the
             apo samplers share a separately loaded AtlasLM.
@@ -249,6 +254,9 @@ class KFoldRunner:
 
         self.share_atlaslm = share_atlaslm
         self.apo_config = apo_config if apo_config is not None else ApoConfig()
+        self.steering_config = (
+            steering_config if steering_config is not None else SteeringConfig()
+        )
 
     def _log(self, message: str, *args: object) -> None:
         """Emit an INFO message when verbose output is enabled."""
@@ -587,6 +595,18 @@ class KFoldRunner:
             logger.warning("%s: disabling affinity because %s.", query.name, reason)
             compute_affinity = False
 
+        if self.steering_config.physical_enabled and num_samples < 2:
+            logger.warning(
+                "%s: physical potential steering requires num_samples >= 2 for "
+                "resampling.",
+                query.name,
+            )
+
+        steering_enabled = (
+            bool(query.constraints) or self.steering_config.physical_enabled
+        )
+        steering = bind_steering(item, self.steering_config) if steering_enabled else None
+
         # Transfer features to the model device, retaining unpadded output sizes.
         f_input = f_input.to(self.device)
         n_atoms = struct.num_atoms
@@ -609,6 +629,7 @@ class KFoldRunner:
                 return_embeddings=return_embeddings,
                 return_distogram=return_distogram,
                 return_traj=return_trajectory,
+                steering=steering,
             )
 
         # Remove coordinate padding and transfer predictions to CPU arrays.
@@ -672,6 +693,7 @@ class KFoldRunner:
                 "use_apo_adapter": self.model.use_apo_adapter,
                 "compute_affinity": compute_affinity,
                 "num_steps": num_steps,
+                "constraints": query.to_dict().get("constraints", []),
                 "use_struct_encoder": self.model.prot_struct_encoder is not None,
                 "use_rna_encoder": self.model.rna_seq_encoder is not None,
                 "cpu_offload": self.model.cpu_offload,
@@ -681,4 +703,6 @@ class KFoldRunner:
             trajectory=trajectory,
             affinity=affinity,
         )
+        if query.constraints or self.steering_config != DEFAULT_STEERING:
+            result.settings["steering"] = self.steering_config.to_dict()
         return result
