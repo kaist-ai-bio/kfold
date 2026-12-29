@@ -88,6 +88,43 @@ class InputDataPipeline:
         InferenceInput
             Unbatched model input with the query, reference structure, and candidates.
         """
+        ref_struct = self.build_reference_structure(query)
+        return self.featurize(
+            query, ref_struct, seed, num_samples, apos=apos, priors=priors
+        )
+
+    def featurize(
+        self,
+        query: Query,
+        ref_struct: RefStructure,
+        seed: int,
+        num_samples: int = 5,
+        *,
+        apos: list[list[ApoChain] | list[ApoMultimer]],
+        priors: list[list[ApoChain] | list[ApoMultimer]],
+    ) -> InferenceInput:
+        """Build model features from a query and a prepared reference structure.
+
+        Parameters
+        ----------
+        query : Query
+            Validated query matching ref_struct.
+        ref_struct : RefStructure
+            Prepared reference structure for query.
+        seed : int
+            Seed for prior sampling and tokenization.
+        num_samples : int
+            Number of prior coordinate samples to prepare for prediction.
+        apos : list[list[ApoChain] | list[ApoMultimer]]
+            Aligned, tokenized apo candidates in query.protein_entries order.
+        priors : list[list[ApoChain] | list[ApoMultimer]]
+            Aligned prior candidates in the same entry order.
+
+        Returns
+        -------
+        InferenceInput
+            Unbatched model input with the query, reference structure, and candidates.
+        """
         # Validate candidate lists.
         if any(not candidates for candidates in [*apos, *priors]):
             raise ValueError(
@@ -98,8 +135,6 @@ class InputDataPipeline:
         prior_rng = np.random.default_rng(np.random.SeedSequence([seed, 0]))
         tokenizer_rng = np.random.default_rng(np.random.SeedSequence([seed, 1]))
 
-        # Build reference chains and bonds from the query.
-        ref_struct = self.build_reference_structure(query)
         num_apo = max((len(candidates) for candidates in apos), default=1)
 
         # Place aligned apo and prior coordinates onto query chain copies.
@@ -238,11 +273,44 @@ class InputDataPipeline:
             Reference structure in query entry, copy, then component order.
             Each protein-pair copy shares an apo/prior coordinate frame.
         """
+        return self._build_reference_structure(query)
+
+    def extend_reference_structure(
+        self, base_structure: RefStructure, added_query: Query
+    ) -> RefStructure:
+        """Append chains and bonds from added_query onto base_structure.
+
+        Parameters
+        ----------
+        base_structure : RefStructure
+            Prepared reference structure for existing chains.
+        added_query : Query
+            Validated query containing only the new entries and bonds to append.
+
+        Returns
+        -------
+        RefStructure
+            Combined reference structure retaining base_structure chains first.
+        """
+        return self._build_reference_structure(added_query, base_structure=base_structure)
+
+    def _build_reference_structure(
+        self,
+        query: Query,
+        *,
+        base_structure: RefStructure | None = None,
+    ) -> RefStructure:
         chain_metas: list[ChainInfo] = []
         chains: list[Chain] = []
-        entity_ids = itertools.count(1)
-        asym_ids = itertools.count(1)
-        asym_by_name: dict[str, int] = {}
+        connections: list[CovalentConnection] = []
+        if base_structure is not None:
+            chain_metas.extend(base_structure.metadata.chains)
+            chains.extend(base_structure.chains)
+            connections.extend(base_structure.connections)
+
+        entity_ids = itertools.count(max((c.entity_id for c in chains), default=0) + 1)
+        asym_ids = itertools.count(len(chains) + 1)
+        asym_by_name = {c.name: c.asym_id for c in chain_metas}
         # Collect bonded atoms before preparing copy-specific ligand chemistry.
         bonded_atoms: dict[str, dict[int, set[str]]] = defaultdict(dict)
         for bond in query.bonds:
@@ -270,6 +338,8 @@ class InputDataPipeline:
                 for name, asym_id, entity_chain in zip(
                     copy_ids, copy_asym_ids, entity_chains, strict=True
                 ):
+                    if name in asym_by_name:
+                        raise ValueError(f"Duplicate chain ID: {name!r}.")
                     asym_by_name[name] = asym_id
                     if isinstance(entry, LigandSequence) and name in bonded_atoms:
                         # Bonded atoms can change which leaving atoms this copy retains.
@@ -299,7 +369,6 @@ class InputDataPipeline:
                     )
 
         # Translate named query bonds into reference-structure chain indices.
-        connections = []
         for bond in query.bonds:
             chain_id1, residue_index1, atom1 = bond.atom1
             chain_id2, residue_index2, atom2 = bond.atom2
@@ -311,10 +380,11 @@ class InputDataPipeline:
                 )
             )
         # Assemble chains, connections, and metadata into one reference structure.
+        struct_id = base_structure.id if base_structure is not None else query.name
         return structure_preparation.prepare_structure(
             chains,
             connections,
-            Metadata(id=query.name, source="query", chains=chain_metas),
+            Metadata(id=struct_id, source="query", chains=chain_metas),
         )
 
     def _prepare_chain(
