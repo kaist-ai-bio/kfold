@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Callable
-from functools import partial
+import dataclasses
 from typing import TypeVar
 
 import torch
@@ -51,7 +50,10 @@ def broadcast_tokens_to_atoms(x: torch.Tensor, token_index: torch.Tensor) -> tor
 
 
 def aggregate_atoms_to_tokens(
-    x: torch.Tensor, token_index: torch.Tensor, mask: torch.Tensor, num_tokens: int
+    x: torch.Tensor,
+    token_index: torch.Tensor,
+    mask: torch.Tensor,
+    num_tokens: int,
 ) -> torch.Tensor:
     """Aggregate atom features to token features. (mean pooling)
 
@@ -62,7 +64,7 @@ def aggregate_atoms_to_tokens(
     token_index: torch.Tensor
         Tensor of shape (*, Natom) mapping each atom to a token index.
     mask: torch.Tensor
-        Tensor of shape (*, Natom) indicating valid atoms
+        Tensor of shape (*, Natom) indicating valid atoms.
     num_tokens: int
         The number of tokens.
 
@@ -72,8 +74,7 @@ def aggregate_atoms_to_tokens(
         Token features of shape (*, Ntoken, D)
     """
     # Prepare indices
-    trash_idx = num_tokens  # An out-of-range index for padding atoms.
-    index = torch.where(mask, token_index, trash_idx)
+    index = torch.where(mask, token_index, num_tokens)
     index_expanded = index.unsqueeze(-1).expand(*x.shape)
 
     # Prepare an output tensor with an extra slot for padding atoms
@@ -94,9 +95,27 @@ def aggregate_atoms_to_tokens(
 
 
 # === Local Attention Indexing === #
-def build_atom_to_qk_fn(
-    length: int, device: str | torch.device
-) -> Callable[[torch.Tensor, int], tuple[torch.Tensor, torch.Tensor]]:
+@dataclasses.dataclass(frozen=True)
+class AtomWindowIndex:
+    """Reusable window-based local attention index for atom sequences."""
+
+    W: int
+    gather_indices: torch.Tensor  # [W * 128]
+    pad_mask: torch.Tensor  # [W, 128]
+
+    def __call__(self, x: torch.Tensor, dim: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Split x into query windows [*, W, 32, *] and key windows [*, W, 128, *]."""
+        dim = dim % x.ndim
+        x_q = x.unflatten(dim, sizes=(self.W, 32))
+        x_k = x.index_select(dim, self.gather_indices).unflatten(dim, sizes=(self.W, 128))
+        mask_shape = [1] * x_k.ndim
+        mask_shape[dim] = self.W
+        mask_shape[dim + 1] = 128
+        x_k = x_k.masked_fill(self.pad_mask.view(*mask_shape), 0)
+        return x_q, x_k
+
+
+def build_atom_to_qk_fn(length: int, device: str | torch.device) -> AtomWindowIndex:
     """Build indices for window-based local attention from atoms to query windows.
 
     Parameters
@@ -108,9 +127,9 @@ def build_atom_to_qk_fn(
 
     Returns
     -------
-    Callable[[torch.Tensor, int], tuple[torch.Tensor, torch.Tensor]]
-        A function that takes an input tensor and a dimension, and returns the
-        query and key tensors for local attention.
+    AtomWindowIndex
+        Callable window indexer that splits an input tensor along a given
+        dimension into query and key windows.
     """
     Lq, Lk = 32, 128  # noqa
     if length % 32 != 0:
@@ -138,51 +157,9 @@ def build_atom_to_qk_fn(
     # Expand block indices to atom indices
     atom_offsets = torch.arange(half_block_size, device=device)
 
-    # Broadcasting to construct full [W, Lk] index matrix
+    # Broadcasting to construct full [W * Lk] flat index tensor
     gather_indices = (
         block_indices[..., None] * half_block_size + atom_offsets[None, None, ...]
-    )
-    gather_indices = gather_indices.view(W, Lk)
+    ).reshape(-1)
 
-    func = partial(convert_atom_to_qk, gather_indices=gather_indices, pad_mask=pad_mask)
-    return func
-
-
-def convert_atom_to_qk(
-    x: torch.Tensor,
-    dim: int,
-    gather_indices: torch.Tensor,
-    pad_mask: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Window-based indexing for local attention.
-
-    Parameters
-    ----------
-    x: torch.Tensor
-        Input tensor of shape [*, L, *]
-    dim: int, optional
-        Dimension along which to unflatten into query/key windows.
-
-    Returns
-    -------
-    torch.Tensor
-        Query tensor of shape [*, W, Lq, *]
-    torch.Tensor
-        Key tensor of shape [*, W, Lk, *]
-    """
-    W = gather_indices.shape[0]
-    dim = dim % x.ndim
-
-    # Get query
-    x_q = x.unflatten(dim, sizes=(W, 32))
-
-    # Get keys using gather indices
-    x_k = x.index_select(dim, gather_indices.view(-1))
-    x_k = x_k.unflatten(dim, sizes=(W, 128))
-
-    # Apply Padding Mask
-    mask_shape = [1] * x_k.ndim
-    mask_shape[dim] = gather_indices.shape[0]  # W
-    mask_shape[dim + 1] = gather_indices.shape[1]  # Lk
-    x_k = x_k.masked_fill(pad_mask.view(*mask_shape), 0)
-    return x_q, x_k
+    return AtomWindowIndex(W=W, gather_indices=gather_indices, pad_mask=pad_mask)

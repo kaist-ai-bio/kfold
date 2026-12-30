@@ -52,6 +52,15 @@ ASSETS_REPO_ID = "kaist-ai-bio/kfold-assets"
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class FoldingSample:
+    """Coordinates and confidence for one sample."""
+
+    coordinates: np.ndarray
+    confidence_summary: dict
+    confidence_scores: dict[str, np.ndarray]
+
+
 @dataclass
 class FoldingResult:
     """Predictions, confidence metrics, and the apo/prior candidates used as inputs.
@@ -79,6 +88,22 @@ class FoldingResult:
     def num_samples(self) -> int:
         """Return the number of predicted coordinate samples."""
         return len(self.coordinates)
+
+    @property
+    def best_index(self) -> int:
+        """Index of the sample with the highest ranking score."""
+        return max(
+            range(self.num_samples),
+            key=lambda i: self.confidence_summary[i]["complex"]["ranking_score"],
+        )
+
+    @property
+    def best(self) -> FoldingSample:
+        """Return the highest-ranked sample."""
+        i = self.best_index
+        return FoldingSample(
+            self.coordinates[i], self.confidence_summary[i], self.confidence_scores[i]
+        )
 
     def save(
         self,
@@ -402,6 +427,46 @@ class KFoldRunner:
             query, seed, num_samples, apos=apos, priors=priors
         )
 
+    def prepare_apo_and_prior(
+        self,
+        query: Query,
+        seed: int,
+        num_apos: int = 1,
+        *,
+        fast: bool | None = None,
+    ) -> tuple[
+        list[list[ApoChain] | list[ApoMultimer]], list[list[ApoChain] | list[ApoMultimer]]
+    ]:
+        """Load provided candidates and generate missing apos with AtlasFold-M."""
+        apos, priors = self.load_apo_and_prior(query)
+        protein_entries = (
+            (sequence_index, entry)
+            for sequence_index, entry in enumerate(query.sequences, start=1)
+            if isinstance(entry, (ProteinSequence, ProteinPair))
+        )
+        for index, (sequence_index, entry) in enumerate(protein_entries):
+            if entry.apo:
+                continue
+            prefix = apo_output_prefix(sequence_index, multimer=entry.is_multimer)
+            sequence = (
+                (entry.sequence1, entry.sequence2)
+                if isinstance(entry, ProteinPair)
+                else entry.sequence
+            )
+            target_name = f"{query.name}_{prefix}"
+            templates = self.apo_runner.resolve_templates(target_name, entry)
+            prediction = self.apo_runner.predict(
+                target_name,
+                sequence,
+                seeds=[seed * 10 + i for i in range(1, num_apos + 1)],
+                templates=templates,
+                fast=fast,
+            )
+            apos[index] = prediction.apos
+            priors[index] = prediction.priors
+            del prediction
+        return apos, priors
+
     @torch.inference_mode()
     def predict(
         self,
@@ -412,6 +477,7 @@ class KFoldRunner:
         num_samples: int = 5,
         num_recycles: int = 10,
         num_steps: int = 100,
+        fast: bool = False,
         compute_affinity: bool = False,
         return_embeddings: bool = False,
         return_trajectory: bool = False,
@@ -436,6 +502,8 @@ class KFoldRunner:
             Number of model recycling iterations.
         num_steps : int
             Number of diffusion sampling steps.
+        fast : bool
+            Use TF32 float32 matmul precision during apo and complex diffusion sampling.
         compute_affinity : bool
             Predict affinity for a single protein–ligand query.
             Unsupported queries emit a warning and continue folding without affinity.
@@ -467,35 +535,10 @@ class KFoldRunner:
 
         prediction_start = perf_counter()
         query = copy.deepcopy(query)
-        # Validate the query and load provided candidates.
+        # Validate the query, load provided candidates, and generate missing apos.
         self._log("Loading provided apo and prior structures for %s.", query.name)
-        apos, priors = self.load_apo_and_prior(query)
-        # Generate apos automatically, keeping models cached for iterative prediction.
-        # Output names use full query positions; candidate lists contain proteins only.
-        protein_entries = (
-            (sequence_index, entry)
-            for sequence_index, entry in enumerate(query.sequences, start=1)
-            if isinstance(entry, (ProteinSequence, ProteinPair))
-        )
-        for index, (sequence_index, entry) in enumerate(protein_entries):
-            prefix = apo_output_prefix(sequence_index, multimer=entry.is_multimer)
-            if not entry.apo:
-                sequence = (
-                    (entry.sequence1, entry.sequence2)
-                    if isinstance(entry, ProteinPair)
-                    else entry.sequence
-                )
-                target_name = f"{query.name}_{prefix}"
-                templates = self.apo_runner.resolve_templates(target_name, entry)
-                prediction = self.apo_runner.predict(
-                    target_name,
-                    sequence,
-                    seeds=[seed * 10 + i for i in range(1, num_apos + 1)],
-                    templates=templates,
-                )
-                apos[index] = prediction.apos
-                priors[index] = prediction.priors
-                del prediction
+        apo_fast = self.apo_config.fast or fast
+        apos, priors = self.prepare_apo_and_prior(query, seed, num_apos, fast=apo_fast)
         # Encode prepared candidates and build the complex model input.
         item = self.build_input(query, seed, num_samples, apos=apos, priors=priors)
 
@@ -507,6 +550,7 @@ class KFoldRunner:
             num_samples=num_samples,
             num_recycles=num_recycles,
             num_steps=num_steps,
+            fast=fast,
             compute_affinity=compute_affinity,
             return_embeddings=return_embeddings,
             return_trajectory=return_trajectory,
@@ -517,6 +561,7 @@ class KFoldRunner:
             "seed": seed,
             "num_apos": num_apos,
             **self.apo_config.to_dict(),
+            "fast": apo_fast,
         }
         self._log("Prediction complete in %.2f s.", perf_counter() - prediction_start)
         return result
@@ -530,6 +575,7 @@ class KFoldRunner:
         num_samples: int = 5,
         num_recycles: int = 10,
         num_steps: int = 100,
+        fast: bool = False,
         compute_affinity: bool = False,
         return_embeddings: bool = False,
         return_distogram: bool = False,
@@ -551,6 +597,8 @@ class KFoldRunner:
             Number of model recycling iterations.
         num_steps : int
             Number of diffusion sampling steps.
+        fast : bool
+            Use TF32 float32 matmul precision during diffusion sampling.
         compute_affinity : bool
             Predict affinity for a single protein–ligand query.
             Unsupported queries emit a warning and continue folding without affinity.
@@ -630,6 +678,7 @@ class KFoldRunner:
                 return_distogram=return_distogram,
                 return_traj=return_trajectory,
                 steering=steering,
+                fast_diffusion=fast,
             )
 
         # Remove coordinate padding and transfer predictions to CPU arrays.
@@ -693,6 +742,7 @@ class KFoldRunner:
                 "use_apo_adapter": self.model.use_apo_adapter,
                 "compute_affinity": compute_affinity,
                 "num_steps": num_steps,
+                "fast": fast,
                 "constraints": query.to_dict().get("constraints", []),
                 "use_struct_encoder": self.model.prot_struct_encoder is not None,
                 "use_rna_encoder": self.model.rna_seq_encoder is not None,

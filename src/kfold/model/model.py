@@ -340,6 +340,9 @@ class KFold(torch.nn.Module):
         *,
         mode: str = "structure",
         steering: ParticleGuidance | None = None,
+        encoded: EncoderOutput | None = None,
+        use_apo_adapter: bool | None = None,
+        fast_diffusion: bool = False,
     ) -> dict[str, dict[str, torch.Tensor]]:
         """Run KFold structure prediction from a fully prepared input.
 
@@ -391,6 +394,9 @@ class KFold(torch.nn.Module):
                 return_traj=return_traj,
                 predict_affinity=predict_affinity,
                 steering=steering,
+                encoded=encoded,
+                use_apo_adapter=use_apo_adapter,
+                fast_diffusion=fast_diffusion,
             )
         elif mode == "affinity_only":
             if steering is not None:
@@ -400,6 +406,7 @@ class KFold(torch.nn.Module):
                 num_recycles,
                 return_embeddings=return_embeddings,
                 return_distogram=return_distogram,
+                encoded=encoded,
             )
         else:
             raise ValueError(f"Unknown inference mode: {mode}")
@@ -426,6 +433,9 @@ class KFold(torch.nn.Module):
         return_traj: bool = False,
         predict_affinity: bool = False,
         steering: ParticleGuidance | None = None,
+        encoded: EncoderOutput | None = None,
+        use_apo_adapter: bool | None = None,
+        fast_diffusion: bool = False,
     ) -> dict[str, dict[str, torch.Tensor]]:
         """Predict structures and confidence, optionally with affinity.
 
@@ -447,6 +457,14 @@ class KFold(torch.nn.Module):
             Whether to return sampling trajectories.
         predict_affinity : bool
             Predict affinity from the trunk before apo-representation mixing.
+        steering : ParticleGuidance | None
+            Optional inference steering guidance for diffusion sampling.
+        encoded : EncoderOutput | None
+            Optional precomputed encoder and apo features for f_input.
+        use_apo_adapter : bool | None
+            Override self.use_apo_adapter for this prediction when set.
+        fast_diffusion : bool, optional
+            Enable TF32 float32 matmul precision strictly during diffusion sampling.
 
         Returns
         -------
@@ -466,7 +484,8 @@ class KFold(torch.nn.Module):
 
         dict_out: dict[str, dict[str, torch.Tensor]] = {}
 
-        encoded = self.encode_input(f_input)
+        if encoded is None:
+            encoded = self.encode_input(f_input)
 
         # Trunk with recycling
         s_inputs, s_lm, z = self.run_trunk(f_input, num_recycles, encoded.lm_single)
@@ -483,7 +502,9 @@ class KFold(torch.nn.Module):
             encoded,
             z,
             num_recycles,
-            apo_adapter=self.use_apo_adapter,
+            apo_adapter=self.use_apo_adapter
+            if use_apo_adapter is None
+            else use_apo_adapter,
         )
         z = apo_output.structure_pair
         apo_context = apo_output.context
@@ -506,6 +527,7 @@ class KFold(torch.nn.Module):
                 chunk_size=10,
                 return_traj=return_traj,
                 steering=steering,
+                use_tf32=fast_diffusion,
             )
 
             # Distogram head
@@ -532,6 +554,7 @@ class KFold(torch.nn.Module):
         *,
         return_embeddings: bool = False,
         return_distogram: bool = False,
+        encoded: EncoderOutput | None = None,
     ) -> dict[str, dict[str, torch.Tensor]]:
         """Predict affinity from a single trunk without sampling structures."""
         if f_input.batch_size != 1:
@@ -540,7 +563,8 @@ class KFold(torch.nn.Module):
                 "Batched input with batch_size > 1 is not supported for inference yet."
             )
 
-        encoded = self.encode_input(f_input)
+        if encoded is None:
+            encoded = self.encode_input(f_input)
         s_inputs, s_lm, z = self.run_trunk(f_input, num_recycles, encoded.lm_single)
         z = z.float()
         out = self.run_affinity_head(

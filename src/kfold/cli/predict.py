@@ -157,6 +157,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="Kernel backend for K-Fold and AtlasFold apo preparation.",
     )
     parser.add_argument(
+        "--fast",
+        action="store_true",
+        help=(
+            "Use TF32 float32 matrix multiplication precision for faster "
+            "diffusion inference with minor numerical differences."
+        ),
+    )
+    parser.add_argument(
         "--gpu-ids",
         type=int,
         nargs="+",

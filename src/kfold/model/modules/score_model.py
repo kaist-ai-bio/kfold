@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import torch
 
 from kfold.data.types.model_input import FoldingInput
-from kfold.model.layers.folding.diffusion import DiffusionStack
+from kfold.model.layers.folding.diffusion import DiffusionCache, DiffusionStack
 from kfold.utils.config import configurable
 
 
@@ -160,7 +160,6 @@ class DiffusionModule(torch.nn.Module):
         r_update : torch.Tensor
             The denoised atom positions, shape [B, N, La, 3].
         """
-        # NOTE (SeonghwanSeo): cuEquiv uses pytorch fallback for short sequences.
         return self.diffusion_stack(
             f_input,
             r_noisy,
@@ -171,134 +170,33 @@ class DiffusionModule(torch.nn.Module):
         )
 
     # === Inference step ===
-    def get_pair_conditioning(
-        self, f_input: FoldingInput, z: torch.Tensor
-    ) -> torch.Tensor:
-        """Get the pair conditioning for the diffusion module.
-        This is time-independent and can be pre-computed before the diffusion steps.
-
-        Parameters
-        ----------
-        f_input : FoldingInput
-            The folding input.
-        z : torch.Tensor
-            The trunk pair representation, shape [B, Lt, Lt, c_z].
-
-        Returns
-        -------
-        z : torch.Tensor
-            The conditioned pair representation, shape [B, Lt, Lt, c_z].
-        """
-        return self._diffusion_stack.get_pair_conditioning(f_input, z)
-
-    def get_single_conditioning(
-        self, s_inputs: torch.Tensor, c_noise: torch.Tensor
-    ) -> torch.Tensor:
-        """Get the single conditioning for the diffusion module.
-        This is time-dependent and needs to be computed at each diffusion step.
-
-        Parameters
-        ----------
-        s_inputs : torch.Tensor
-            The input single representation, shape [B, Lt, c_s].
-        c_noise : torch.Tensor
-            Tensor of shape (B, N) containing diffusion noise level (or sigma).
-            c_noise = 1/4 log(t_hat / sigma_data) (See Algorithm.)
-
-        Returns
-        -------
-        s : torch.Tensor
-            The single conditioning, shape [B, N, Lt, c_s].
-        """
-        return self._diffusion_stack.get_single_conditioning(s_inputs, c_noise)
-
-    def get_atom_embeddings(
+    def build_rollout_cache(
         self,
         f_input: FoldingInput,
+        s_inputs: torch.Tensor,
         z: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Prepare the inputs which are static across diffusion steps.
-        # Algorithm 5 Line 1-10, 13-14.
+    ) -> DiffusionCache:
+        """Precompute time-independent diffusion tensors for one inference rollout."""
+        return self._diffusion_stack.build_rollout_cache(f_input, s_inputs, z)
 
-        Parameters
-        ----------
-        f_input : FoldingInput
-            The folding input.
-        z : torch.Tensor
-            The trunk pair conditioning, shape [B, Lt, Lt, c_z].
+    def embed_noise(self, c_noise: torch.Tensor) -> torch.Tensor:
+        """Embed diffusion noise levels into single-conditioning space."""
+        return self._diffusion_stack.single_conditioning.embed_noise(c_noise)
 
-        Returns
-        -------
-        q : torch.Tensor
-            The atom single representation, shape [B, La, c_atom].
-        c : torch.Tensor
-            The atom single conditioning, shape [B, La, c_atom].
-        p : torch.Tensor
-            The atom pair representation, shape [B, La, La, c_atompair].
-        """
-        return self._diffusion_stack.get_atom_embeddings(f_input, z)
-
-    def get_pair_bias(self, z: torch.Tensor) -> torch.Tensor:
-        """Get the pair bias for the token transformer.
-        This is time-independent and can be pre-computed before the diffusion steps.
-
-        Parameters
-        ----------
-        z : torch.Tensor
-            The pair conditioning, shape [B, Lt, Lt, c_z].
-
-        Returns
-        -------
-        pair_bias : torch.Tensor
-            The pair bias for the token transformer, shape [B, Nblock, H, Lt, Lt].
-        """
-        return self._diffusion_stack.get_pair_bias(z)
+    def apply_single_transitions(
+        self, s_proj: torch.Tensor, fourier_embed: torch.Tensor
+    ) -> torch.Tensor:
+        """Combine projected single features with noise embeddings and transitions."""
+        return self._diffusion_stack.single_conditioning.apply_transitions(
+            s_proj, fourier_embed
+        )
 
     def step(
         self,
-        # atom-level inputs
-        r_noisy: torch.Tensor,
-        q: torch.Tensor,
-        c: torch.Tensor,
-        p: torch.Tensor,
-        token_index: torch.Tensor,
-        atom_mask: torch.Tensor,
-        # token-level inputs
+        r_t: torch.Tensor,
+        r_T: torch.Tensor,
         s: torch.Tensor,
-        pair_bias: torch.Tensor,
-        token_mask: torch.Tensor,
+        cache: DiffusionCache,
     ) -> torch.Tensor:
-        """Forward pass of the AF3 diffusion module (Time-dependent part only)
-        See Section 3.7 Algorithm 20: Diffusion Module in the AF3 paper.
-
-        Parameters
-        ----------
-        r_noisy: torch.Tensor
-            The noisy atom positions, shape [B, N, La, 3],
-            where N is number of diffusion samples and La is number of atoms.
-        q: torch.Tensor
-            The atom single representation, shape [B, La, c_atom].
-        c: torch.Tensor
-            The atom conditioning, shape [B, La, c_atom].
-        p: torch.Tensor
-            The atom pair representation, shape [B, W, Lq, Lk, c_atompair],
-            where W is the number of attention windows.
-        token_index: torch.Tensor
-            The token index for each atom, shape [B, La].
-        atom_mask: torch.Tensor
-            The atom padding mask, shape [B, La].
-        s: torch.Tensor
-            The single conditioning, shape [B, N, Lt, c_s].
-        pair_bias: torch.Tensor
-            The pair bias for the token transformer, shape [B, Nblock, H, Lt, Lt].
-        token_mask: torch.Tensor
-            The token padding mask, shape [B, Lt].
-
-        Returns
-        -------
-        r_update : torch.Tensor
-            The scaled updated atom positions, shape [B, N, La, 3].
-        """
-        return self._diffusion_stack.step(
-            r_noisy, q, c, p, token_index, atom_mask, s, pair_bias, token_mask
-        )
+        """Run one time-dependent diffusion step using precomputed rollout cache."""
+        return self._diffusion_stack.step(r_t, r_T, s, cache)

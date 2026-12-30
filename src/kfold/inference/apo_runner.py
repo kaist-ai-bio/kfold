@@ -15,11 +15,9 @@
 """Load, predict, and save apo structures independently of K-Fold."""
 
 import gc
-import io
 import json
 import logging
 from collections.abc import Iterator, Sequence
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, fields
 from datetime import date, datetime
 from pathlib import Path
@@ -33,12 +31,7 @@ from atlasfold.data.template_input import (
     TemplateInput,
     resolve_templates,
 )
-from atlasfold.data.template_search import (
-    TemplateSearch,
-    _filter_hits,
-    _normalize_sequence,
-    _profile,
-)
+from atlasfold.data.template_search import TemplateSearch
 from atlasfold.pretrained import load_model as load_atlasfold
 from atlasfold.runner import SamplingConfig
 from atlasfold.runner_multimer import MultimerFoldingRunner, MultimerInput
@@ -66,6 +59,7 @@ class ApoConfig:
     mlm_prob: float = 0.15
     num_samples: int = 5
     num_steps: int | Literal["dynamic"] = "dynamic"
+    fast: bool = False
     template_search: bool = False
     template_dir: Path | None = None
     pdb_seqres: Path | None = None
@@ -89,8 +83,9 @@ class ApoConfig:
             type(self.num_steps) is not int or self.num_steps < 1
         ):
             raise ValueError("num_steps must be 'dynamic' or a positive integer.")
-        if type(self.template_search) is not bool:
-            raise ValueError("template_search must be a boolean.")
+        for name in ("fast", "template_search"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be a boolean.")
         for name in ("template_dir", "pdb_seqres", "template_root_dir"):
             value = getattr(self, name)
             if value is not None and not isinstance(value, Path):
@@ -420,6 +415,7 @@ class ApoRunner:
         seeds: list[int],
         *,
         templates: ChainTemplates | None = None,
+        fast: bool | None = None,
     ) -> ApoPrediction:
         """Generate ranked apo and prior predictions for one target.
 
@@ -433,6 +429,8 @@ class ApoRunner:
             Generation seeds in output order.
         templates : ChainTemplates | None
             Optional resolved per-chain templates.
+        fast : bool | None
+            Override ApoConfig.fast for AtlasFold-M diffusion sampling.
 
         Returns
         -------
@@ -440,12 +438,14 @@ class ApoRunner:
             Best apo per seed and all prior predictions, ordered by seed and
             descending ranking score within each seed.
         """
-        return next(self.predict_iter([(name, sequence, templates)], seeds))
+        return next(self.predict_iter([(name, sequence, templates)], seeds, fast=fast))
 
     def predict_iter(
         self,
         inputs: Sequence[ApoInputLike],
         seeds: list[int],
+        *,
+        fast: bool | None = None,
     ) -> Iterator[ApoPrediction]:
         """Yield one target's ranked apo and prior predictions at a time.
 
@@ -456,13 +456,15 @@ class ApoRunner:
             AtlasFold-M processes length buckets in ascending order.
         seeds : list[int]
             Generation seeds shared by every target in this call.
+        fast : bool | None
+            Override ApoConfig.fast for AtlasFold-M diffusion sampling.
 
         Yields
         ------
         ApoPrediction
             Ranked apo and prior predictions for one target.
         """
-        for batch in self.predict_iter_batch(inputs, seeds):
+        for batch in self.predict_iter_batch(inputs, seeds, fast=fast):
             yield from batch
 
     @staticmethod
@@ -503,6 +505,8 @@ class ApoRunner:
         self,
         inputs: Sequence[ApoInputLike],
         seeds: list[int],
+        *,
+        fast: bool | None = None,
     ) -> Iterator[list[ApoPrediction]]:
         """Yield predictions together for each AtlasFold-M model batch.
 
@@ -512,6 +516,8 @@ class ApoRunner:
             Named targets with a sequence or chain list and optional templates.
         seeds : list[int]
             Generation seeds shared by every target.
+        fast : bool | None
+            Override ApoConfig.fast for AtlasFold-M diffusion sampling.
 
         Yields
         ------
@@ -524,6 +530,7 @@ class ApoRunner:
         runner = self.load_model()
         normalized = self._normalize_inputs(inputs)
         templates_by_name = {item.name: item.templates for item in normalized}
+        use_fast = self.config.fast if fast is None else fast
 
         # Group by diffusion step count so dynamic single-chain steps batch cleanly.
         inputs_by_steps: dict[int, list[MultimerInput]] = {}
@@ -539,6 +546,7 @@ class ApoRunner:
                 mlm_prob=self.config.mlm_prob,
                 num_samples=self.config.num_samples,
                 sampling_config=SamplingConfig(num_steps=steps),
+                fast=use_fast,
                 max_tokens_per_batch=self.config.max_tokens_per_batch,
             ):
                 batch = []
@@ -694,103 +702,3 @@ def _iter_entry_chains(
             ("B", entry.sequence2, entry.templates2, entry.msa2),
         ]
     return [("A", entry.sequence, entry.templates, entry.msa)]
-
-
-##################################################
-# TOOD: move to AtlasFold codebase
-##################################################
-def _build_msa_hmm_bytes(item: tuple[str, Path]) -> bytes:
-    """Build a plan7 HMM profile from an A3M file and return its binary bytes."""
-    from pyhmmer import easel
-
-    query, path = item
-    hmm = _profile(path, query, easel.Alphabet.amino())
-    buf = io.BytesIO()
-    hmm.write(buf, binary=True)
-    return buf.getvalue()
-
-
-def search_templates_batch(
-    searcher: TemplateSearch,
-    queries: Sequence[tuple[str, Path | None]],
-) -> None:
-    """Populate searcher's cache in batch using pyhmmer query-level parallelism."""
-    pending: dict[tuple[str, Path | None], None] = {}
-    for sequence, msa in queries:
-        query = _normalize_sequence(sequence)
-        if not query:
-            raise ValueError("Empty query sequence.")
-        path = Path(msa) if msa is not None else None
-        key = (query, path)
-        if key not in searcher._cache:
-            pending[key] = None
-    if not pending:
-        return
-
-    try:
-        from pyhmmer import easel, hmmsearch, plan7
-    except ImportError as exc:
-        raise ImportError("Template search requires 'pyhmmer>=0.12'.") from exc
-
-    alphabet = easel.Alphabet.amino()
-    targets = searcher._load_targets(alphabet)
-    seq_keys = [(query, path) for query, path in pending if path is None]
-    msa_keys = [(query, path) for query, path in pending if path is not None]
-
-    if seq_keys:
-        builder = plan7.Builder(alphabet)
-        bg = plan7.Background(alphabet)
-        hmms = [
-            builder.build(
-                easel.TextSequence(name="query", sequence=query).digitize(alphabet), bg
-            )[0]
-            for query, _ in seq_keys
-        ]
-        parallel = "queries" if len(hmms) >= searcher.cpus else "targets"
-        for (query, path), hits in zip(
-            seq_keys,
-            hmmsearch(
-                hmms,
-                targets,
-                cpus=searcher.cpus,
-                parallel=parallel,
-                Z=searcher._total_targets or None,
-            ),
-            strict=True,
-        ):
-            searcher._cache[(query, path)] = _filter_hits(
-                query, hits, searcher._get_entry, searcher._target_groups
-            )
-
-    if msa_keys:
-        from pyhmmer import plan7
-
-        if searcher.cpus > 1 and len(msa_keys) > 1:
-            workers = min(searcher.cpus, len(msa_keys))
-            with ProcessPoolExecutor(max_workers=workers) as pool:
-                raw_hmms = list(pool.map(_build_msa_hmm_bytes, msa_keys))
-            hmms = [plan7.HMMFile(io.BytesIO(data)).read() for data in raw_hmms]
-        else:
-            hmms = [_profile(path, query, alphabet) for query, path in msa_keys]
-        parallel = "queries" if len(hmms) >= searcher.cpus else "targets"
-        for (query, path), hits in zip(
-            msa_keys,
-            hmmsearch(
-                hmms,
-                targets,
-                cpus=searcher.cpus,
-                parallel=parallel,
-                Z=searcher._total_targets or None,
-                F1=0.1,
-                F2=0.1,
-                F3=0.1,
-                E=100,
-                incE=100,
-                domE=100,
-                incdomE=100,
-            ),
-            strict=True,
-        ):
-            searcher._cache[(query, path)] = _filter_hits(
-                query, hits, searcher._get_entry, searcher._target_groups
-            )

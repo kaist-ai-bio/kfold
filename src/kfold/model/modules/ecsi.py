@@ -21,6 +21,7 @@ Models the transition from source (apo) to target (holo) conformations.
 
 import dataclasses
 import math
+import warnings
 from collections.abc import Callable
 from typing import Literal, TypeVar
 
@@ -28,6 +29,7 @@ import numpy as np
 import torch
 
 from kfold.data.types.model_input import FoldingInput
+from kfold.model.layers.folding.diffusion import DiffusionCache
 from kfold.model.primitives.utils import expand_dim
 from kfold.steering.guidance import ParticleGuidance
 from kfold.steering.sampler import sample_steered
@@ -104,6 +106,30 @@ def custom_rigid_align(
             )
 
     return aligned_coords.to(original_dtype)
+
+
+@dataclasses.dataclass(frozen=True)
+class _RolloutMask:
+    """Precomputed atom mask tensors reused across one rollout."""
+
+    mask: torch.Tensor  # (B, 1, Natom)
+    inv_mask_4d: torch.Tensor  # (B, 1, Natom, 1)
+    weights_4d: torch.Tensor  # (B, 1, Natom, 1), float32
+    total_mass: torch.Tensor  # (B, 1, 1)
+    has_valid_atoms: bool
+
+    @classmethod
+    def from_pad_mask(cls, pad_mask: torch.Tensor) -> "_RolloutMask":
+        mask = pad_mask[..., None, :]
+        weights_4d = mask.to(dtype=torch.float32)[..., None]
+        total_mass = weights_4d.sum(dim=-2).clamp(min=1.0)  # (B, 1, 1)
+        return cls(
+            mask=mask,
+            inv_mask_4d=~mask[..., None],
+            weights_4d=weights_4d,
+            total_mass=total_mass,
+            has_valid_atoms=bool(mask.any()),
+        )
 
 
 # === Main ECSI module implementation === #
@@ -338,6 +364,7 @@ class KFoldECSI:
         self.cfg = cfg
         self.score_model: DiffusionModule = score_model
         self.random_augmentation = CenterRandomAugmentation()
+        self._graph_stream: torch.cuda.Stream | None = None
 
         # ECSI preconditioning & coefficients
         self.sigma_0: float = cfg.sigma_0
@@ -479,6 +506,7 @@ class KFoldECSI:
         return_traj: bool = False,
         *,
         steering: ParticleGuidance | None = None,
+        use_tf32: bool = False,
     ) -> dict[str, torch.Tensor]:
         r"""Sample structures via ECSI sampling.
 
@@ -487,6 +515,8 @@ class KFoldECSI:
         SDE stochasticity.
 
         Supplying steering enables stochastic guidance and particle resampling.
+        Setting use_tf32 enables TF32 float32 matmul precision strictly during
+        diffusion sampling.
 
         The high-time sampling SDE is:
         dX_t = b(t, X_t, x_T) dt + \sqrt{2\epsilon_t} dW_t
@@ -497,88 +527,106 @@ class KFoldECSI:
         \hat{z}_t = (x_t - \alpha_t \hat{x}_0 - \beta_t x_T) / \gamma_t
         \epsilon_t = \eta (\gamma_t \dot{\gamma}_t + 1/\alpha_t \gamma_t^2)
         """
-        if steering is not None:
-            return sample_steered(
-                self,
-                f_input,
-                s_inputs,
-                z,
-                steering,
-                align_fn=custom_rigid_align,
-                num_steps=num_steps,
+        # Scope TF32 to diffusion sampling only so the trunk keeps full fp32 precision.
+        prev_matmul_precision = (
+            torch.get_float32_matmul_precision()
+            if use_tf32 and s_inputs.device.type == "cuda"
+            else None
+        )
+        if prev_matmul_precision is not None:
+            torch.set_float32_matmul_precision("high")
+
+        try:
+            if steering is not None:
+                return sample_steered(
+                    self,
+                    f_input,
+                    s_inputs,
+                    z,
+                    steering,
+                    num_steps=num_steps,
+                    num_samples=num_samples,
+                    chunk_size=chunk_size,
+                    return_traj=return_traj,
+                )
+
+            model = self.score_model
+
+            # Get the exact production schedule and precompute churn + noise embeddings.
+            times, churn_steps, fourier_embeds = self._prepare_rollout_schedule(
+                num_steps, s_inputs.device
+            )
+
+            # Sample x_T from prior (apo structures)
+            x_T = self.sample_prior(f_input, num_samples)  # (B, N, Natom, 3)
+            x_t = x_T.clone()
+            rollout_mask = self._prepare_rollout_mask(f_input.atom.pad_mask)
+
+            # Compute time-independent variables once outside the denoising loop.
+            cache = model.build_rollout_cache(f_input, s_inputs, z)
+            del z
+            denoise_step = self._make_denoise_step(
+                cache,
+                fourier_embeds[0:1],
                 num_samples=num_samples,
                 chunk_size=chunk_size,
-                return_traj=return_traj,
             )
 
-        model = self.score_model
+            traj: list[torch.Tensor] = []
 
-        # Get the exact production schedule (from t_max toward t_min).
-        times = self.get_sampling_schedule(num_steps)
+            def append_traj(x_t: torch.Tensor):
+                if return_traj:
+                    traj.append(x_t.cpu())
 
-        # Sample x_T from prior (apo structures)
-        x_T = self.sample_prior(f_input, num_samples)  # (B, N, Natom, 3)
-        x_t = x_T.clone()
-        mask = f_input.atom.pad_mask[..., None, :]  # (B, 1, Natom)
-
-        # Compute time-independent variables
-        z = model.get_pair_conditioning(f_input, z)
-        q, c, p = model.get_atom_embeddings(f_input, z)
-        pair_bias = model.get_pair_bias(z)
-
-        def run_step(x_t: torch.Tensor, t: float) -> torch.Tensor:
-            c_noise = torch.tensor(self.c_noise(t), device=s_inputs.device)
-            s = model.get_single_conditioning(s_inputs, c_noise.view(1, 1))
-            return self.inference_step(
-                f_input, x_t, x_T, t, q, c, p, s, pair_bias, chunk_size
-            )
-
-        traj: list[torch.Tensor] = []
-
-        def append_traj(x_t: torch.Tensor):
-            if return_traj:
-                traj.append(x_t.cpu())
-
-        # Sampling loop
-        append_traj(x_t)
-        for step_idx in range(num_steps):
-            # Apply random augmentation without centering to preserve x_T/x_t translation.
-            x_t, x_T = self.random_augmentation(x_t, x_T, mask=mask, centering=False)
-
-            t = times[step_idx]
-            t_next = times[step_idx + 1]
-
-            x_noisy, t = self._apply_forward_pinned_churn(x_t, x_T, mask, t)
-
-            # Get denoised prediction \hat{x}_0
-            x_0_hat = run_step(x_noisy, t)
-
-            # Rotate x_0_hat toward x_t before centering.
-            x_0_hat = custom_rigid_align(x_0_hat, x_noisy, mask, rotation_only=True)
-
-            # Centering the predicted x_0_hat
-            x_0_hat = do_centering(x_0_hat, mask=mask)
-
-            use_ode = t <= self.sde_end_time
-            x_t = self._update_step(
-                x_noisy,
-                x_0_hat,
-                x_T,
-                mask,
-                t,
-                t_next,
-                mode="ode" if use_ode else "sde",
-                equation="si" if use_ode else "ecsi",
-            )
+            # Sampling loop
             append_traj(x_t)
+            for step_idx in range(num_steps):
+                # Apply random augmentation without centering to preserve translation.
+                x_t, x_T = self.random_augmentation(
+                    x_t, x_T, mask=rollout_mask.mask, centering=False
+                )
 
-        sample_out: dict[str, torch.Tensor] = {}
-        sample_out["init_coordinates"] = x_T
-        sample_out["coordinates"] = x_t
-        if return_traj:
-            sample_out["traj"] = torch.stack(traj, dim=-3)  # (B, N, num_steps, Natom, 3)
+                t_next = times[step_idx + 1]
+                x_noisy, t = self._apply_resolved_churn(
+                    x_t,
+                    x_T,
+                    rollout_mask.inv_mask_4d,
+                    times[step_idx],
+                    churn_steps[step_idx],
+                )
 
-        return sample_out
+                # Get denoised prediction \hat{x}_0
+                x_0_hat = denoise_step(
+                    x_noisy, x_T, t, fourier_embeds[step_idx : step_idx + 1]
+                )
+
+                # Rotate x_0_hat toward x_noisy and center without host syncs.
+                x_0_hat = self._align_and_center(x_0_hat, x_noisy, rollout_mask)
+
+                use_ode = t <= self.sde_end_time
+                x_t = self._update_step(
+                    x_noisy,
+                    x_0_hat,
+                    x_T,
+                    rollout_mask.mask,
+                    t,
+                    t_next,
+                    mode="ode" if use_ode else "sde",
+                    equation="si" if use_ode else "ecsi",
+                )
+                append_traj(x_t)
+
+            sample_out: dict[str, torch.Tensor] = {}
+            sample_out["init_coordinates"] = x_T
+            sample_out["coordinates"] = x_t
+            if return_traj:
+                # (B, N, num_steps, Natom, 3)
+                sample_out["traj"] = torch.stack(traj, dim=-3)
+
+            return sample_out
+        finally:
+            if prev_matmul_precision is not None:
+                torch.set_float32_matmul_precision(prev_matmul_precision)
 
     def sample_prior(self, f_input: FoldingInput, num_samples: int) -> torch.Tensor:
         """Sample xT (prior) coordinates for ECSI sampling.
@@ -608,116 +656,221 @@ class KFoldECSI:
         x_T = self.random_augmentation(x_T, mask=x_T_mask, centering=False)
         return x_T
 
+    _prepare_rollout_mask = staticmethod(_RolloutMask.from_pad_mask)
+
+    def _prepare_rollout_schedule(
+        self, num_steps: int, device: torch.device
+    ) -> tuple[
+        list[float],
+        list[tuple[float, float, float, float] | None],
+        torch.Tensor,
+    ]:
+        """Precompute sampling times, deterministic churn, and noise embeddings."""
+        times = self.get_sampling_schedule(num_steps)
+        churn_steps = [self._resolve_churn_step(times[i]) for i in range(num_steps)]
+        t_hats = [
+            step[0] if step is not None else times[i]
+            for i, step in enumerate(churn_steps)
+        ]
+        c_noises = torch.tensor(
+            [self.c_noise(t_hat) for t_hat in t_hats],
+            device=device,
+            dtype=torch.float32,
+        ).unsqueeze(-1)  # [num_steps, 1]
+        fourier_embeds = self.score_model.embed_noise(c_noises)  # [num_steps, 1, c_s]
+        return times, churn_steps, fourier_embeds
+
+    @staticmethod
+    def _align_and_center(
+        coords: torch.Tensor,
+        target: torch.Tensor,
+        rollout_mask: _RolloutMask,
+    ) -> torch.Tensor:
+        """Rotate coords onto target and center without host-device syncs."""
+        if not rollout_mask.has_valid_atoms:
+            return coords
+        inv_mask_4d = rollout_mask.inv_mask_4d
+        original_dtype = coords.dtype
+        with torch.autocast(device_type=coords.device.type, enabled=False):
+            coords_f = coords.float().masked_fill(inv_mask_4d, 0.0)
+            target_f = target.float().masked_fill(inv_mask_4d, 0.0)
+
+            coords_center = coords_f.sum(dim=-2) / rollout_mask.total_mass
+            target_center = target_f.sum(dim=-2) / rollout_mask.total_mass
+
+            coords_c = coords_f - coords_center[..., None, :]
+            target_c = target_f - target_center[..., None, :]
+            H = (coords_c * rollout_mask.weights_4d).mT @ target_c
+
+            try:
+                U, _, V = torch.linalg.svd(H)
+                sign = torch.sign(torch.linalg.det(U @ V))
+                U_fixed = torch.cat(
+                    (U[..., :2], U[..., 2:3] * sign[..., None, None]), dim=-1
+                )
+                RT = U_fixed @ V
+                aligned = coords_f @ RT
+            except RuntimeError as e:
+                warnings.warn(
+                    f"SVD failed during weighted rigid alignment: {e}. "
+                    "Returning identity rotation.",
+                    stacklevel=2,
+                )
+                aligned = coords_f
+
+            center = (
+                aligned.sum(dim=-2, keepdim=True) / rollout_mask.total_mass[..., None]
+            )
+            aligned = (aligned - center).masked_fill(inv_mask_4d, 0.0)
+        return aligned.to(original_dtype)
+
+    def _make_denoise_step(
+        self,
+        cache: DiffusionCache,
+        fourier_template: torch.Tensor,
+        *,
+        num_samples: int,
+        chunk_size: int | None,
+    ) -> Callable[[torch.Tensor, torch.Tensor, float, torch.Tensor], torch.Tensor]:
+        """Return a per-step denoiser using a CUDA graph when eligible, else eager."""
+        device = cache.s_proj.device
+        chunk_n = num_samples if chunk_size is None else min(num_samples, chunk_size)
+        if device.type != "cuda" or torch.is_grad_enabled() or num_samples % chunk_n != 0:
+
+            def eager_denoise_step(
+                x_t: torch.Tensor,
+                x_T: torch.Tensor,
+                t: float,
+                fourier_step: torch.Tensor,
+            ) -> torch.Tensor:
+                s = self.score_model.apply_single_transitions(cache.s_proj, fourier_step)
+                return self.inference_step(x_t, x_T, t, s, cache, chunk_size)
+
+            return eager_denoise_step
+
+        B, _, La, _ = cache.q.shape
+        buf_r_t = torch.zeros((B, chunk_n, La, 3), device=device, dtype=torch.float32)
+        buf_r_T = torch.zeros_like(buf_r_t)
+        buf_fourier = torch.zeros_like(fourier_template)
+        buf_out = torch.empty_like(buf_r_t)
+
+        def run_step() -> torch.Tensor:
+            s = self.score_model.apply_single_transitions(cache.s_proj, buf_fourier)
+            return self.score_model.step(buf_r_t, buf_r_T, s, cache)
+
+        # Reuse one side stream per device so cuBLAS workspace (~32 MiB/stream)
+        # does not accumulate across PyTorch's 32-stream pool.
+        if self._graph_stream is None or self._graph_stream.device != device:
+            self._graph_stream = torch.cuda.Stream(device=device)
+        stream = self._graph_stream
+
+        # Isolate warmup/capture so CUDA graph creation does not shift the RNG stream.
+        with (
+            torch.cuda.device(device),
+            torch.random.fork_rng(devices=[device], device_type="cuda"),
+        ):
+            stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(stream):
+                for _ in range(3):
+                    _ = run_step()
+            torch.cuda.current_stream(device).wait_stream(stream)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                buf_out.copy_(run_step())
+
+        def graph_denoise_step(
+            x_t: torch.Tensor,
+            x_T: torch.Tensor,
+            t: float,
+            fourier_step: torch.Tensor,
+        ) -> torch.Tensor:
+            c_in, c_skip, c_out = self._get_bridge_scalings(t)
+            buf_fourier.copy_(fourier_step)
+            if chunk_n == num_samples:
+                torch.mul(x_t, c_in, out=buf_r_t)
+                torch.div(x_T, self.sigma_T, out=buf_r_T)
+                graph.replay()
+                r_update = buf_out
+            else:
+                r_update = torch.empty_like(x_t)
+                for st in range(0, num_samples, chunk_n):
+                    end = st + chunk_n
+                    torch.mul(x_t[:, st:end], c_in, out=buf_r_t)
+                    torch.div(x_T[:, st:end], self.sigma_T, out=buf_r_T)
+                    graph.replay()
+                    r_update[:, st:end].copy_(buf_out)
+            return c_skip * x_t + c_out * r_update
+
+        return graph_denoise_step
+
     def inference_step(
         self,
-        f_input: FoldingInput,
         x_t: torch.Tensor,
         x_T: torch.Tensor,
         t: float,
-        q: torch.Tensor,
-        c: torch.Tensor,
-        p: torch.Tensor,
         s: torch.Tensor,
-        pair_bias: torch.Tensor,
+        cache: DiffusionCache,
         chunk_size: int | None = None,
     ) -> torch.Tensor:
-        """Forward pass through the score model.
-        See Section 3.7: Diffusion Module, Algorithm 20 of AlphaFold3 paper.
+        """Forward pass through the score model using precomputed rollout cache.
 
         Parameters
         ----------
-        f_input : FoldingInput
-            FoldingInput object containing model inputs.
         x_t : torch.Tensor
-            Noisy atom coordinates. Shape (B, N, L, 3).
+            Noisy atom coordinates. Shape (B, N, La, 3).
         x_T : torch.Tensor
-            Prior (apo) coordinates. Shape (B, N, L, 3).
+            Prior (apo) coordinates. Shape (B, N, La, 3).
         t : float
             Diffusion time value for the current step, in range [0, 1].
-        q : torch.Tensor
-            The atom single representation, shape [B, Natom, c_atom].
-        c : torch.Tensor
-            The atom single conditioning, shape [B, Natom, c_atom].
-        p : torch.Tensor
-            The atom pair representation, shape [B, Natom, Natom, c_atompair].
         s : torch.Tensor
-            Single conditioning. Shape (B, 1, L, c_s), broadcast to (B, N, L, c_s).
-        pair_bias : torch.Tensor
-            The pair bias for the token transformer, shape [B, Nblock, H, Lt, Lt].
+            Single conditioning. Shape (B, 1, Lt, c_s), broadcast to (B, N, Lt, c_s).
+        cache : DiffusionCache
+            Precomputed time-independent diffusion tensors.
+        chunk_size : int | None
+            Optional maximum number of samples per score-model chunk.
 
         Returns
         -------
         x_out : torch.Tensor
-            Denoised atom coordinates. Shape (B, N, L, 3).
+            Denoised atom coordinates. Shape (B, N, La, 3).
         """
-        token_index = f_input.atom.token_index  # [B, Natom]
-        atom_mask = f_input.atom.pad_mask  # [B, Natom]
-        token_mask = f_input.token.pad_mask  # [B, L]
+        c_in, c_skip, c_out = self._get_bridge_scalings(t)
+        r_t = c_in * x_t
+        r_T = x_T / self.sigma_T
 
-        c_in, c_skip, c_out = self._get_bridge_scalings(t)  # [B, N]
-
-        # Input preconditioning: r_noisy = c_in * x_t
-        r_noisy = c_in * x_t
-
-        # End-point conditioning: r_T = x_T / sigma_T
-        r_T = x_T / self.sigma_T  # [B, N, L, 3]
-        r_noisy = torch.cat([r_noisy, r_T], dim=-1)
-
-        def _step(r: torch.Tensor) -> torch.Tensor:
-            return self.score_model.step(
-                r,  # [B, N, L, 6]
-                q,  # [B, Natom, c_atom]
-                c,  # [B, Natom, c_atom]
-                p,  # [B, Natom, Natom, c_atompair]
-                token_index,  # [B, Natom]
-                atom_mask,  # [B, Natom]
-                s,  # [B, 1, Ntoken, c_s]
-                pair_bias,  # [B, Nblock, H, Lt, Lt]
-                token_mask,  # [B, L]
-            )
-
-        if chunk_size is None:
-            r_update = _step(r_noisy)
+        num_samples = x_t.shape[1]
+        if chunk_size is None or chunk_size >= num_samples:
+            r_update = self.score_model.step(r_t, r_T, s, cache)
         else:
-            r_update = torch.zeros_like(x_t)
-            for st in range(0, x_t.shape[1], chunk_size):
-                end = st + chunk_size
-                r_update[:, st:end] = _step(r_noisy[:, st:end])
+            r_update = torch.empty_like(x_t)
+            for st in range(0, num_samples, chunk_size):
+                end = min(st + chunk_size, num_samples)
+                r_update[:, st:end] = self.score_model.step(
+                    r_t[:, st:end], r_T[:, st:end], s, cache
+                )
 
         # Output preconditioning: \hat{x}_0 = c_{skip} * x_t + c_{out} * F_\theta
-        x_out = c_skip * x_t + c_out * r_update
-        return x_out
+        return c_skip * x_t + c_out * r_update
 
-    def _apply_forward_pinned_churn(
-        self,
-        x_t: torch.Tensor,
-        x_T: torch.Tensor,
-        mask: torch.Tensor,
-        t: float,
-        noise: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, float]:
-        """Apply forward-pinned churn with a time-dependent noise inflation.
-
-        The effective noise scale selects t_hat within the configured churn band;
-        the model still receives x-space coordinates. Targets beyond the band
-        are capped at time_max.
-        """
+    def _resolve_churn_step(self, t: float) -> tuple[float, float, float, float] | None:
+        """Resolve deterministic churn coefficients for time t, or None if inactive."""
         # Keep both bounds open so the initial state consumes no churn RNG.
         if not self.churn_end_time < t < self.time_max:
-            return x_t, t
+            return None
 
         span = self.time_max - self.churn_end_time
         weight = ((t - self.churn_end_time) / span) ** 2
         low_factor, high_factor = self.churn_factor_range
         chi = low_factor + (high_factor - low_factor) * weight
         if chi <= 0.0:
-            return x_t, t
+            return None
 
         coeff = self.coeff
         sigma = float(coeff.sigma_eff(t))
         target = (1.0 + chi) * sigma
         if target <= sigma:
-            return x_t, t
+            return None
         if target >= float(coeff.sigma_eff(self.time_max)):
             t_hat = self.time_max
         else:
@@ -731,25 +884,32 @@ class KFoldECSI:
                     high = mid
             t_hat = high
         if t_hat <= t:
-            return x_t, t
+            return None
 
         alpha_ratio = float(coeff.alpha(t_hat)) / _clip(float(coeff.alpha(t)))
         variance = (
             float(coeff.gamma(t_hat)) ** 2 - (alpha_ratio**2) * float(coeff.gamma(t)) ** 2
         )
         if variance <= 0.0:
-            return x_t, t
+            return None
 
-        if noise is None:
-            noise = torch.randn_like(x_t)
-        elif noise.shape != x_t.shape:
-            raise ValueError("Sigma-matched churn noise must match x_t shape.")
-        noise = noise.masked_fill(~mask[..., None], 0.0)
-        x_hat = (
-            alpha_ratio * x_t
-            + (float(coeff.beta(t_hat)) - alpha_ratio * float(coeff.beta(t))) * x_T
-            + math.sqrt(variance) * noise
-        )
+        beta_coeff = float(coeff.beta(t_hat)) - alpha_ratio * float(coeff.beta(t))
+        return t_hat, alpha_ratio, beta_coeff, math.sqrt(variance)
+
+    @staticmethod
+    def _apply_resolved_churn(
+        x_t: torch.Tensor,
+        x_T: torch.Tensor,
+        inv_mask_4d: torch.Tensor,
+        t: float,
+        resolved: tuple[float, float, float, float] | None,
+    ) -> tuple[torch.Tensor, float]:
+        """Apply precomputed forward-pinned churn coefficients."""
+        if resolved is None:
+            return x_t, t
+        t_hat, alpha_ratio, beta_coeff, noise_std = resolved
+        noise = torch.randn_like(x_t).masked_fill(inv_mask_4d, 0.0)
+        x_hat = alpha_ratio * x_t + beta_coeff * x_T + noise_std * noise
         return x_hat, t_hat
 
     def _update_step(
