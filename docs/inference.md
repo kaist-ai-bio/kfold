@@ -145,6 +145,7 @@ The default `--stage all` prepares apos and predicts complexes.
 | `--steering-config` | Built-in defaults | YAML settings for [inference steering](#steering-configuration). |
 | `--use-potentials` | Off | Enable interchain steric clash potential during sampling (requires `--num-samples >= 2`). |
 | `--kernel` | `auto` | Backend for K-Fold and AtlasFold apo preparation: `auto`, `triton`, `cuequiv`, or `torch`; `auto` prefers Triton, then cuEquivariance, then PyTorch. |
+| `--fast` | Off | Use TF32 float32 matrix multiplication precision during apo and complex diffusion sampling for faster inference with minor numerical differences. |
 | `--gpu-ids` | `0` | Unique non-negative visible CUDA device IDs. |
 | `--disable-struct-encoder` | Off | Disable the protein structure encoder to save memory. |
 | `--enable-apo-adapter` | Off | Adapt complex structure predictions using apo representations. |
@@ -168,6 +169,7 @@ Disabling it retains apo coordinates and also works for affinity-only prediction
 The default settings are suitable for most systems.
 For additional compute, increase seeds; structure prediction generally does not need more than 10 recycles.
 For faster structure prediction, we recommend `--num-recycles 3`.
+Pass `--fast` to enable TF32 precision during apo and complex diffusion sampling for additional speedup with minor numerical differences.
 
 Use `--seeds` for independent runs and `--num-samples` for the number of predictions per seed:
 
@@ -186,6 +188,7 @@ num_recycles: 3
 mlm_prob: 0.15
 num_samples: 5
 num_steps: dynamic
+fast: false
 template_search: false
 template_dir: null
 pdb_seqres: null
@@ -196,7 +199,7 @@ template_search_cpus: 8
 
 `max_tokens_per_batch` controls the trade-off between throughput and memory use ([see AtlasFold](https://github.com/SeonghwanSeo/atlasfold/tree/main#performance-and-gpu-memory)).
 `num_steps: dynamic` uses 50 diffusion steps up to 512 total residues and 100 steps for longer targets.
-Command-line flags (`--template-search`, `--template-dir`, `--max-template-date`, `--template-search-cpus`) override the corresponding YAML values.
+Command-line flags (`--fast`, `--template-search`, `--template-dir`, `--max-template-date`, `--template-search-cpus`) override the corresponding YAML values.
 
 ### Steering configuration
 

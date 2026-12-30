@@ -58,6 +58,7 @@ See `kfold --help`, the [inference guide](docs/inference.md), or the [Python API
 By default, K-Fold prepares apo structures with [AtlasFold](https://github.com/SeonghwanSeo/atlasfold), then runs complex structure prediction.
 You can also [provide apo structures](docs/inference.md#providing-apo-structures) from experiments or other prediction tools (e.g., AlphaFold2).
 Apo generation also supports [templates](docs/inference.md#templates), searched from sequences (`--template-search`) or MSAs, or provided explicitly.
+Pass `--fast` to enable TF32 precision during apo and complex diffusion sampling for faster inference with minor numerical differences.
 
 **Inference steering:**
 Guide complex prediction with binding pocket or pairwise contact [constraints](docs/inference.md#constraints).

@@ -432,6 +432,8 @@ class KFoldRunner:
         query: Query,
         seed: int,
         num_apos: int = 1,
+        *,
+        fast: bool | None = None,
     ) -> tuple[
         list[list[ApoChain] | list[ApoMultimer]], list[list[ApoChain] | list[ApoMultimer]]
     ]:
@@ -458,6 +460,7 @@ class KFoldRunner:
                 sequence,
                 seeds=[seed * 10 + i for i in range(1, num_apos + 1)],
                 templates=templates,
+                fast=fast,
             )
             apos[index] = prediction.apos
             priors[index] = prediction.priors
@@ -500,7 +503,7 @@ class KFoldRunner:
         num_steps : int
             Number of diffusion sampling steps.
         fast : bool
-            Use TF32 float32 matmul precision during diffusion sampling.
+            Use TF32 float32 matmul precision during apo and complex diffusion sampling.
         compute_affinity : bool
             Predict affinity for a single protein–ligand query.
             Unsupported queries emit a warning and continue folding without affinity.
@@ -534,7 +537,8 @@ class KFoldRunner:
         query = copy.deepcopy(query)
         # Validate the query, load provided candidates, and generate missing apos.
         self._log("Loading provided apo and prior structures for %s.", query.name)
-        apos, priors = self.prepare_apo_and_prior(query, seed, num_apos)
+        apo_fast = self.apo_config.fast or fast
+        apos, priors = self.prepare_apo_and_prior(query, seed, num_apos, fast=apo_fast)
         # Encode prepared candidates and build the complex model input.
         item = self.build_input(query, seed, num_samples, apos=apos, priors=priors)
 
@@ -557,6 +561,7 @@ class KFoldRunner:
             "seed": seed,
             "num_apos": num_apos,
             **self.apo_config.to_dict(),
+            "fast": apo_fast,
         }
         self._log("Prediction complete in %.2f s.", perf_counter() - prediction_start)
         return result

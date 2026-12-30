@@ -104,6 +104,7 @@ Sampling defaults match the CLI.
 | `num_samples` | `5` | Predictions per seed. |
 | `num_recycles` | `10` | Number of model recycling iterations. |
 | `num_steps` | `100` | Number of diffusion steps. |
+| `fast` | `False` | Use TF32 float32 matrix multiplication precision during apo and complex diffusion sampling for faster inference with minor numerical differences. |
 | `return_embeddings` | `False` | Include shared single and pair embeddings in `result.embeddings`. |
 | `return_trajectory` | `False` | Include per-sample diffusion trajectories in `result.trajectory`. |
 | `return_distogram` | `False` | Include shared distance logits and metadata in `result.distogram`. |

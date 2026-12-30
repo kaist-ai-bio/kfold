@@ -41,7 +41,6 @@ from kfold.inference.apo_runner import (
     entry_needs_template_search,
     resolve_entry_templates,
     save_apo_and_prior,
-    search_templates_batch,
 )
 from kfold.inference.query import ProteinPair, ProteinSequence, Query, Template
 
@@ -89,9 +88,11 @@ class ApoInput:
 
 
 def load_apo_config(args: argparse.Namespace) -> ApoConfig:
-    """Load ApoConfig YAML if provided and apply CLI template overrides."""
+    """Load ApoConfig YAML if provided and apply CLI overrides."""
     config = ApoConfig.load(args.apo_config) if args.apo_config else ApoConfig()
     overrides = {}
+    if getattr(args, "fast", False):
+        overrides["fast"] = True
     if getattr(args, "template_search", False):
         overrides["template_search"] = True
     if getattr(args, "template_dir", None) is not None:
@@ -474,7 +475,7 @@ def _resolve_queued_templates(
                     search_queries.append((sequence, msa))
         if search_queries:
             start = perf_counter()
-            search_templates_batch(searcher, search_queries)
+            searcher.search_batch(search_queries)
             logger.info(
                 "Batch template search complete for %d chain queries in %.2fs.",
                 len(search_queries),

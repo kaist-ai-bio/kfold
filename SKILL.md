@@ -30,7 +30,7 @@ Outside a checkout, consult the matching version of the [K-Fold repository](http
 | User intent | CLI setting | Result |
 | --- | --- | --- |
 | Predict structures | Default workflow | Prepare apos, then predict complexes and confidence |
-| Predict structures quickly | `--num-recycles 3` | Structure prediction with fewer recycles |
+| Predict structures quickly | `--num-recycles 3`, `--fast` | Fewer recycles and/or TF32 diffusion sampling for faster inference |
 | Predict structures and affinity | `--affinity` | Structures, confidence, and shared affinity scores |
 | Predict affinity only | `--stage affinity` | Prepare required apos and predict affinity without complex structures or confidence |
 | Prepare apos only | `--stage apo` | Prepared queries and apo structures |
@@ -67,6 +67,7 @@ kfold --stage affinity --input query.yaml --out-dir affinity-only
 
 Use the default settings for most systems and preserve explicit user settings.
 For additional compute, generally increase seeds; structure prediction usually does not need more than 10 recycles.
+Pass `--fast` to enable TF32 precision during apo and complex diffusion sampling for faster inference with minor numerical differences.
 For external structures and ensembles, follow [providing apo structures](docs/inference.md#providing-apo-structures).
 For template-guided apo generation, pass `--template-search` (or set `msa` / `templates` in the query); see [templates](docs/inference.md#templates).
 For binding pocket or contact restraints, add `constraints` to the query; pass `--use-potentials` (with `--num-samples >= 2`) to reduce interchain steric clashes, and optionally `--steering-config` to override defaults (see [constraints](docs/inference.md#constraints) and [steering configuration](docs/inference.md#steering-configuration)).

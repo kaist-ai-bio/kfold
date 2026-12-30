@@ -146,6 +146,7 @@ class _KFoldScorer:
             )
 
         self.runner = runner
+        self._apo_fast = self.runner.apo_config.fast or self.fast
         self.steering_config = (
             runner.steering_config if steering_config is None else steering_config
         )
@@ -223,7 +224,9 @@ class _KFoldScorer:
     def _prepare_ensembles(
         self, query: Query, seed: int, use_struct_encoder: bool
     ) -> tuple[list[ApoEnsemble], list[ApoEnsemble]]:
-        apos, priors = self.runner.prepare_apo_and_prior(query, seed, self.num_apos)
+        apos, priors = self.runner.prepare_apo_and_prior(
+            query, seed, self.num_apos, fast=self._apo_fast
+        )
         if use_struct_encoder:
             for ensemble in apos:
                 for apo in ensemble:
@@ -419,6 +422,7 @@ class _KFoldScorer:
                 "target_seed": self.seed,
                 "num_apos": self.num_apos,
                 **self.runner.apo_config.to_dict(),
+                "fast": self._apo_fast,
             },
         )
 
