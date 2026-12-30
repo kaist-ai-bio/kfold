@@ -22,7 +22,7 @@ from kfold.data.types.model_input import FoldingInput
 from kfold.model.primitives import LayerNorm, LinearNoBias
 from kfold.utils.checkpointing import checkpoint_fn
 
-from .diffusion_transformer import LocalTransformerStack
+from .diffusion_transformer import LocalAttentionCache, LocalTransformerStack
 from .utils import (
     aggregate_atoms_to_tokens,
     broadcast_tokens_to_atoms,
@@ -379,6 +379,22 @@ class AtomAttentionEncoder(nn.Module):
         q_skip, c_skip, p_skip = q, c, p
         return a, q_skip, c_skip, p_skip
 
+    def forward_cached(
+        self,
+        q: torch.Tensor,
+        r_noisy: torch.Tensor,
+        token_index: torch.Tensor,
+        mask: torch.Tensor,
+        num_tokens: int,
+        local_cache: LocalAttentionCache,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run diffusion atom encoding using precomputed rollout cache."""
+        q = q + self.linear_r_to_q(r_noisy)
+        q = self.transformer.forward_cached(q, local_cache)
+        q_to_a = self.relu(self.linear_q_to_a(q))
+        a = aggregate_atoms_to_tokens(q_to_a, token_index, mask, num_tokens=num_tokens)
+        return a, q
+
 
 class AtomAttentionDecoder(nn.Module):
     """Atom attention decoder.
@@ -482,3 +498,16 @@ class AtomAttentionDecoder(nn.Module):
         # Project atom representation to updated coordinates
         r_update = self.linear_q_to_r(self.layernorm_q(q.float()))  # [*, N, La, 3]
         return r_update
+
+    def forward_cached(
+        self,
+        a: torch.Tensor,
+        q_skip: torch.Tensor,
+        token_index: torch.Tensor,
+        local_cache: LocalAttentionCache,
+    ) -> torch.Tensor:
+        """Run diffusion atom decoding using precomputed rollout cache."""
+        a_to_q = self.linear_a_to_q(a)
+        q = broadcast_tokens_to_atoms(a_to_q, token_index) + q_skip
+        q = self.transformer.forward_cached(q, local_cache)
+        return self.linear_q_to_r(self.layernorm_q(q.float()))

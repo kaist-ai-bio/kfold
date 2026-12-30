@@ -30,7 +30,7 @@ def attention_pair_bias(
     x_q: torch.Tensor,
     x_k: torch.Tensor,
     pair_bias: torch.Tensor,
-    mask: torch.Tensor,
+    mask: torch.Tensor | None,
     *,
     kernel_backend: str,
     call_site: str,
@@ -47,7 +47,7 @@ def attention_pair_bias(
         Normalized key/value features of shape (*, Lk, C).
     pair_bias : torch.Tensor
         Pair bias broadcastable to (*, H, Lq, Lk).
-    mask : torch.Tensor
+    mask : torch.Tensor | None
         Valid-key mask broadcastable to (*, Lk).
     kernel_backend : str
         Implementation: "torch", "sdpa", "cuequiv", or "triton".
@@ -242,7 +242,7 @@ def torch_attention_pair_bias(
     k: torch.Tensor,
     v: torch.Tensor,
     pair_bias: torch.Tensor,
-    mask: torch.Tensor,
+    mask: torch.Tensor | None,
     w_proj_g: torch.Tensor,
     w_proj_o: torch.Tensor,
     b_proj_g: torch.Tensor | None,
@@ -251,10 +251,11 @@ def torch_attention_pair_bias(
     attn_scale: float | None = None,
 ) -> torch.Tensor:
     """Compute gated attention with pair bias using explicit PyTorch operations."""
-    # Mask out invalid positions in pair bias
-    pair_bias = (
-        pair_bias - inf * ((~mask.bool()).float()[..., None, None, :])
-    )  # [*, H, Lq, Lk]
+    if mask is not None:
+        # Mask out invalid positions in pair bias
+        pair_bias = (
+            pair_bias - inf * ((~mask.bool()).float()[..., None, None, :])
+        )  # [*, H, Lq, Lk]
 
     # === Attention === #
     Av = _attention(
@@ -277,7 +278,7 @@ def sdpa_attention_pair_bias(
     k: torch.Tensor,
     v: torch.Tensor,
     pair_bias: torch.Tensor,
-    mask: torch.Tensor,
+    mask: torch.Tensor | None,
     w_proj_g: torch.Tensor,
     w_proj_o: torch.Tensor,
     b_proj_g: torch.Tensor | None,
@@ -299,7 +300,7 @@ def sdpa_attention_pair_bias(
         Values of shape (*, H, Lk, C_h).
     pair_bias : torch.Tensor
         Pair bias broadcastable to (*, H, Lq, Lk).
-    mask : torch.Tensor
+    mask : torch.Tensor or None
         Valid-key mask broadcastable to (*, Lk).
     w_proj_g : torch.Tensor
         Gate projection weight.
@@ -319,7 +320,9 @@ def sdpa_attention_pair_bias(
     torch.Tensor
         Gated attention output with the same shape as s.
     """
-    bias = pair_bias.to(q.dtype).masked_fill(~mask.bool()[..., None, None, :], -inf)
+    bias = pair_bias.to(q.dtype)
+    if mask is not None:
+        bias = bias.masked_fill(~mask.bool()[..., None, None, :], -inf)
     bias = bias.expand(*q.shape[:-2], q.shape[-2], k.shape[-2])
     # PyTorch efficient SDPA can omit its backward LSE workspace when only the
     # additive bias requires grad (frozen diffusion, trainable conditioning).

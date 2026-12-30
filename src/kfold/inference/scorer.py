@@ -92,6 +92,7 @@ class _KFoldScorer:
         num_samples: int,
         num_recycles: int,
         num_steps: int,
+        fast: bool = False,
         use_target_struct_encoder: bool,
         use_binder_struct_encoder: bool,
         use_apo_adapter: bool | None,
@@ -112,6 +113,7 @@ class _KFoldScorer:
         self.num_samples = num_samples
         self.num_recycles = num_recycles
         self.num_steps = num_steps
+        self.fast = fast
 
         self._owns_runner = runner is None
         if runner is None:
@@ -347,6 +349,7 @@ class _KFoldScorer:
                 steering=steering,
                 encoded=encoded,
                 use_apo_adapter=self.use_apo_adapter,
+                fast_diffusion=self.fast,
             )
 
     def _structure_result(
@@ -387,6 +390,7 @@ class _KFoldScorer:
             "num_samples": self.num_samples,
             "num_recycles": self.num_recycles,
             "num_steps": self.num_steps,
+            "fast": self.fast,
             "use_apo_adapter": self.use_apo_adapter,
             "compute_affinity": affinity is not None,
             "constraints": item.query.to_dict().get("constraints", []),
@@ -432,6 +436,7 @@ class KFoldLigandScorer(_KFoldScorer):
         num_samples: int = 1,
         num_recycles: int = 3,
         num_steps: int = 100,
+        fast: bool = False,
         use_struct_encoder: bool = True,
         use_apo_adapter: bool | None = None,
         apo_config: ApoConfig | None = None,
@@ -466,6 +471,7 @@ class KFoldLigandScorer(_KFoldScorer):
             num_samples=num_samples,
             num_recycles=num_recycles,
             num_steps=num_steps,
+            fast=fast,
             use_target_struct_encoder=use_struct_encoder,
             use_binder_struct_encoder=False,
             use_apo_adapter=use_apo_adapter,
@@ -549,6 +555,7 @@ class KFoldProteinScorer(_KFoldScorer):
         num_samples: int = 1,
         num_recycles: int = 3,
         num_steps: int = 100,
+        fast: bool = False,
         use_target_struct_encoder: bool = True,
         use_binder_struct_encoder: bool = True,
         use_apo_adapter: bool | None = None,
@@ -566,6 +573,7 @@ class KFoldProteinScorer(_KFoldScorer):
             num_samples=num_samples,
             num_recycles=num_recycles,
             num_steps=num_steps,
+            fast=fast,
             use_target_struct_encoder=use_target_struct_encoder,
             use_binder_struct_encoder=use_binder_struct_encoder,
             use_apo_adapter=use_apo_adapter,

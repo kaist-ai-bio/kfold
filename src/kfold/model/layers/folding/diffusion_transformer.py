@@ -28,9 +28,9 @@ a = a + ConditionedTransitionBlock(a, s)
 See https://github.com/google-deepmind/alphafold3/blob/f3e86f27dfac16559d16f470bb2f9323eb357f1f/src/alphafold3/model/network/diffusion_transformer.py#L209-L226
 """
 
+import dataclasses
 from functools import partial
 
-import einops
 import torch
 import torch.nn as nn
 
@@ -39,7 +39,16 @@ from kfold.model.primitives.utils import add, permute_final_dims
 from kfold.utils.checkpointing import checkpoint_blocks
 
 from .attention_pair_bias import CrossAttentionPairBias, SelfAttentionPairBias
-from .utils import build_atom_to_qk_fn
+from .utils import AtomWindowIndex, build_atom_to_qk_fn
+
+
+@dataclasses.dataclass
+class LocalAttentionCache:
+    """Precomputed time-independent tensors for a LocalTransformerStack."""
+
+    to_qk: AtomWindowIndex
+    s_qk: tuple[torch.Tensor, torch.Tensor]
+    pair_bias: torch.Tensor  # [Nblock, ..., W, H, Lq, Lk], mask-folded
 
 
 class ConditionedTransitionBlock(nn.Module):
@@ -304,7 +313,7 @@ class CachedGlobalTransformerStack(nn.Module):
         a: torch.Tensor,
         s: torch.Tensor,
         pair_bias: torch.Tensor,
-        mask: torch.Tensor,
+        mask: torch.Tensor | None = None,
     ):
         """Cached version of the global transformer stack forward pass.
 
@@ -315,12 +324,15 @@ class CachedGlobalTransformerStack(nn.Module):
         s : torch.Tensor
             The single conditioning tensor (*, L, c_s)
         pair_bias : torch.Tensor
-            The pair bias tensor (*, Nblock, H, L, L)
-        mask : torch.Tensor
-            The attention mask tensor (*, L)
+            The pair bias tensor (Nblock, *, H, L, L)
+        mask : torch.Tensor | None
+            The attention mask tensor (*, L).
         """
-        # Move block dimension to batch dimension for checkpointing
-        pair_bias = einops.rearrange(pair_bias, "... n h q k -> n ... h q k").contiguous()
+        if not torch.is_grad_enabled() or self.blocks_per_ckpt is None:
+            for i, block in enumerate(self.blocks):
+                a = block(a, s, pair_bias[i], mask)
+            return a
+
         blocks = [
             partial(
                 b,
@@ -378,7 +390,7 @@ class CachedGlobalTransformerBlock(nn.Module):
         a: torch.Tensor,
         s: torch.Tensor,
         pair_bias: torch.Tensor,
-        mask: torch.Tensor,
+        mask: torch.Tensor | None,
     ) -> torch.Tensor:
         """Cached version of the global transformer block forward pass.
 
@@ -390,8 +402,8 @@ class CachedGlobalTransformerBlock(nn.Module):
             The single conditioning tensor (*, L, c_s)
         pair_bias : torch.Tensor
             The pair bias tensor (*, H, L, L)
-        mask : torch.Tensor
-            The attention mask tensor (*, L)
+        mask : torch.Tensor | None
+            The attention mask tensor (*, L).
 
         Returns
         -------
@@ -462,6 +474,20 @@ class LocalTransformerStack(nn.Module):
             ]
         )
 
+    def prepare_pair_bias(
+        self,
+        z: torch.Tensor,
+        mask_k: torch.Tensor,
+    ) -> torch.Tensor:
+        """Project atom pair features into mask-folded per-block attention bias."""
+        z_ln = self.layernorm_z(z)
+        inv_mask = ~mask_k.bool()[..., None, None, :]
+        biases = []
+        for block in self.blocks:
+            pb = permute_final_dims(block.linear_z_to_bias(z_ln), (0, 3, 1, 2))
+            biases.append(pb.masked_fill(inv_mask, -block.attention.inf))
+        return torch.stack(biases, dim=0).contiguous()
+
     def forward(
         self,
         a: torch.Tensor,
@@ -505,6 +531,16 @@ class LocalTransformerStack(nn.Module):
                 z,
                 mask_k,
             )  # [*, W, Lq, c_a]
+            a = a_q.flatten(-3, -2)  # [*, L, c_a]
+        return a
+
+    def forward_cached(self, a: torch.Tensor, cache: LocalAttentionCache) -> torch.Tensor:
+        """Run local attention using precomputed window index, conditioning, and bias."""
+        to_qk = cache.to_qk
+        s_q, s_k = cache.s_qk
+        for i, block in enumerate(self.blocks):
+            a_q, a_k = to_qk(a, -2)  # [*, W, Lq/Lk, c_a]
+            a_q = block.forward_cached(a_q, a_k, s_q, s_k, cache.pair_bias[i])
             a = a_q.flatten(-3, -2)  # [*, L, c_a]
         return a
 
@@ -593,5 +629,19 @@ class LocalTransformerBlock(nn.Module):
         )
         a_q = _add(a_q, attention_update)
         # Line 3
+        a_q = _add(a_q, self.transition(a_q, s_q))
+        return a_q
+
+    def forward_cached(
+        self,
+        a_q: torch.Tensor,
+        a_k: torch.Tensor,
+        s_q: torch.Tensor,
+        s_k: torch.Tensor,
+        pair_bias: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run one local transformer block with precomputed mask-folded pair bias."""
+        _add = partial(add, inplace=not self.training and not torch.is_grad_enabled())
+        a_q = _add(a_q, self.attention(a_q, a_k, s_q, s_k, pair_bias, mask=None))
         a_q = _add(a_q, self.transition(a_q, s_q))
         return a_q

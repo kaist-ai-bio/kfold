@@ -5,9 +5,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
-from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -15,7 +15,6 @@ import torch
 
 from kfold.data.types.model_input import FoldingInput
 from kfold.steering.guidance import ParticleGuidance, ParticleWeights, select_particles
-from kfold.utils.geometry.random_augment import do_centering
 
 if TYPE_CHECKING:
     from kfold.model.modules.ecsi import KFoldECSI
@@ -39,7 +38,6 @@ def sample_steered(
     z: torch.Tensor,
     steering: ParticleGuidance,
     *,
-    align_fn: Callable[..., torch.Tensor],
     num_steps: int = 100,
     num_samples: int = 1,
     chunk_size: int | None = None,
@@ -47,33 +45,29 @@ def sample_steered(
 ) -> dict[str, torch.Tensor]:
     """Run ECSI sampling with stochastic restraint guidance and particle resampling."""
     model = sampler.score_model
-    times = sampler.get_sampling_schedule(num_steps)
+    stochastic = sampler.eta > 0
+    has_restraints = steering.has_restraints
+    needs_grad = has_restraints and stochastic
 
     # Sample x_T from prior (apo structures)
     x_T = sampler.sample_prior(f_input, num_samples)  # (B, N, Natom, 3)
     x_t = x_T.clone()
-    mask = f_input.atom.pad_mask[..., None, :]  # (B, 1, Natom)
+    rollout_mask = sampler._prepare_rollout_mask(f_input.atom.pad_mask)
+    mask = rollout_mask.mask
+
     particles = ParticleWeights(steering, x_t)
-    stochastic = sampler.eta > 0
-    has_restraints = steering.has_restraints
     guidance_start = steering.config.guidance_start
     short_schedule = num_steps < 3
     sde_end_time = sampler.sde_end_time
     if steering.pocket_only and stochastic and not short_schedule:
         sde_end_time = min(sde_end_time, _POCKET_SDE_END_TIME)
 
-    # Compute time-independent variables
-    with torch.no_grad():
-        z = model.get_pair_conditioning(f_input, z)
-        q, c, p = model.get_atom_embeddings(f_input, z)
-        pair_bias = model.get_pair_bias(z)
-
-    grad_input = f_input
-    if has_restraints and stochastic:
-        with torch.inference_mode(False):
-            q, c, p, pair_bias = map(_autograd_input, (q, c, p, pair_bias))
-            # The backward pass saves the denoiser indices and masks.
-            grad_input = dataclasses.replace(
+    # Precompute rollout schedule and cache. When restraint autograd is active,
+    # build cache tensors outside inference mode so backward can save them.
+    cache_ctx = torch.inference_mode(False) if needs_grad else contextlib.nullcontext()
+    with cache_ctx, torch.no_grad():
+        if needs_grad:
+            cache_input = dataclasses.replace(
                 f_input,
                 atom=dataclasses.replace(
                     f_input.atom,
@@ -84,22 +78,36 @@ def sample_steered(
                     f_input.token, pad_mask=_autograd_input(f_input.token.pad_mask)
                 ),
             )
+            cache_s, cache_z = _autograd_input(s_inputs), _autograd_input(z)
+        else:
+            cache_input, cache_s, cache_z = f_input, s_inputs, z
+        times, churn_steps, fourier_embeds = sampler._prepare_rollout_schedule(
+            num_steps, s_inputs.device
+        )
+        cache = model.build_rollout_cache(cache_input, cache_s, cache_z)
+    del z, cache_z
+
+    with torch.no_grad():
+        denoise_step = sampler._make_denoise_step(
+            cache,
+            fourier_embeds[0:1],
+            num_samples=num_samples,
+            chunk_size=chunk_size,
+        )
 
     def run_step(
-        x_t: torch.Tensor, t: float, *, guided: bool
+        x_t: torch.Tensor, t: float, fourier_step: torch.Tensor, *, guided: bool
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        with torch.no_grad():
-            c_noise = torch.tensor(sampler.c_noise(t), device=s_inputs.device)
-            s = model.get_single_conditioning(s_inputs, c_noise.view(1, 1))
-            if not guided:
-                return sampler.inference_step(
-                    f_input, x_t, x_T, t, q, c, p, s, pair_bias, chunk_size
-                ), None
+        if not guided:
+            with torch.no_grad():
+                return denoise_step(x_t, x_T, t, fourier_step), None
+
+        with torch.inference_mode(False), torch.no_grad():
+            s = model.apply_single_transitions(cache.s_proj, fourier_step)
 
         estimates, scores = [], []
         batch_size = x_t.shape[1] if chunk_size is None else chunk_size
         with torch.inference_mode(False), torch.enable_grad():
-            s = _autograd_input(s)
             for particle, prior in zip(
                 x_t.split(batch_size, dim=1),
                 x_T.split(batch_size, dim=1),
@@ -107,15 +115,11 @@ def sample_steered(
             ):
                 particle = particle.detach().clone().requires_grad_(True)
                 prediction = sampler.inference_step(
-                    grad_input,
                     particle,
                     _autograd_input(prior),
                     t,
-                    q,
-                    c,
-                    p,
                     s,
-                    pair_bias,
+                    cache,
                 )
                 score = steering.proposal_scores(prediction, particle)
                 estimates.append(prediction.detach())
@@ -141,10 +145,14 @@ def sample_steered(
         # Apply random augmentation without centering to preserve x_T/x_t translation.
         x_t, x_T = sampler.random_augmentation(x_t, x_T, mask=mask, centering=False)
 
-        t = times[step_idx]
         t_next = times[step_idx + 1]
-
-        x_noisy, t = sampler._apply_forward_pinned_churn(x_t, x_T, mask, t)
+        x_noisy, t = sampler._apply_resolved_churn(
+            x_t,
+            x_T,
+            rollout_mask.inv_mask_4d,
+            times[step_idx],
+            churn_steps[step_idx],
+        )
 
         use_ode = t <= sde_end_time
         # A short schedule has no interior step in the usual progress window.
@@ -155,6 +163,7 @@ def sample_steered(
         x_0_hat, scores = run_step(
             x_noisy,
             t,
+            fourier_embeds[step_idx : step_idx + 1],
             guided=(
                 observe
                 and has_restraints
@@ -164,11 +173,8 @@ def sample_steered(
             ),
         )
 
-        # Rotate x_0_hat toward x_t before centering.
-        x_0_hat = align_fn(x_0_hat, x_noisy, mask, rotation_only=True)
-
-        # Centering the predicted x_0_hat
-        x_0_hat = do_centering(x_0_hat, mask=mask)
+        # Rotate x_0_hat toward x_noisy and center without host syncs.
+        x_0_hat = sampler._align_and_center(x_0_hat, x_noisy, rollout_mask)
 
         noise_transform = None
         if observe:

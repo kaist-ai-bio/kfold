@@ -342,6 +342,7 @@ class KFold(torch.nn.Module):
         steering: ParticleGuidance | None = None,
         encoded: EncoderOutput | None = None,
         use_apo_adapter: bool | None = None,
+        fast_diffusion: bool = False,
     ) -> dict[str, dict[str, torch.Tensor]]:
         """Run KFold structure prediction from a fully prepared input.
 
@@ -395,6 +396,7 @@ class KFold(torch.nn.Module):
                 steering=steering,
                 encoded=encoded,
                 use_apo_adapter=use_apo_adapter,
+                fast_diffusion=fast_diffusion,
             )
         elif mode == "affinity_only":
             if steering is not None:
@@ -433,6 +435,7 @@ class KFold(torch.nn.Module):
         steering: ParticleGuidance | None = None,
         encoded: EncoderOutput | None = None,
         use_apo_adapter: bool | None = None,
+        fast_diffusion: bool = False,
     ) -> dict[str, dict[str, torch.Tensor]]:
         """Predict structures and confidence, optionally with affinity.
 
@@ -460,6 +463,8 @@ class KFold(torch.nn.Module):
             Optional precomputed encoder and apo features for f_input.
         use_apo_adapter : bool | None
             Override self.use_apo_adapter for this prediction when set.
+        fast_diffusion : bool, optional
+            Enable TF32 float32 matmul precision strictly during diffusion sampling.
 
         Returns
         -------
@@ -522,6 +527,7 @@ class KFold(torch.nn.Module):
                 chunk_size=10,
                 return_traj=return_traj,
                 steering=steering,
+                use_tf32=fast_diffusion,
             )
 
             # Distogram head

@@ -116,7 +116,7 @@ class SelfAttentionPairBias(AttentionPairBias):
         a: torch.Tensor,
         s: torch.Tensor | None,
         pair_bias: torch.Tensor,
-        mask: torch.Tensor,
+        mask: torch.Tensor | None,
     ) -> torch.Tensor:
         """Forward pass.
 
@@ -128,8 +128,8 @@ class SelfAttentionPairBias(AttentionPairBias):
             The single conditioning tensor (..., L, c_s).
         pair_bias : torch.Tensor
             The pair representation tensor (..., H, L, L)
-        mask : torch.Tensor
-            The attention mask tensor (..., L)
+        mask : torch.Tensor | None
+            The attention mask tensor (..., L).
         Returns
         -------
         a : torch.Tensor
@@ -210,7 +210,7 @@ class CrossAttentionPairBias(AttentionPairBias):
         s_q: torch.Tensor | None,
         s_k: torch.Tensor | None,
         pair_bias: torch.Tensor,
-        mask: torch.Tensor,
+        mask: torch.Tensor | None,
     ) -> torch.Tensor:
         """Forward pass.
 
@@ -226,8 +226,8 @@ class CrossAttentionPairBias(AttentionPairBias):
             The key/value single conditioning tensor (..., W, Lk, c_s).
         pair_bias : torch.Tensor
             The pair representation tensor (..., W, H, Lq, Lk)
-        mask : torch.Tensor
-            The attention mask tensor (..., W, Lk)
+        mask : torch.Tensor | None
+            The attention mask tensor (..., W, Lk).
 
 
         Returns
