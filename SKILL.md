@@ -35,6 +35,7 @@ Outside a checkout, consult the matching version of the [K-Fold repository](http
 | Predict affinity only | `--stage affinity` | Prepare required apos and predict affinity without complex structures or confidence |
 | Prepare apos only | `--stage apo` | Prepared queries and apo structures |
 | Fold prepared inputs | `--stage complex` | Complex predictions from apos already saved in the output directory |
+| Screen binders against one target | Python API (`KFoldLigandScorer` / `KFoldProteinScorer`) | Score many ligands or protein binders against a fixed target |
 
 Affinity requires one protein chain and one noncovalent ligand.
 Unsupported queries with `--affinity` warn and continue folding without affinity.
@@ -98,7 +99,8 @@ result.save("predictions-python/run-1")
 ```
 
 For structure-only prediction, omit compute_affinity.
-Use the CLI affinity stage for an affinity-only workflow.
+For screening many ligands or protein binders against one target, use `KFoldLigandScorer` or `KFoldProteinScorer` (see [the Python API guide](docs/python_api.md#scoring-binders-against-a-fixed-target)).
+For CLI affinity-only runs, use `--stage affinity`.
 
 ## Check and explain results
 

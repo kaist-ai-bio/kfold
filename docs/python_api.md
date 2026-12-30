@@ -181,3 +181,77 @@ To use this configuration for automatic generation, pass `apo_config=config` to 
 
 AtlasFold stays loaded for repeated calls.
 Call `apo_runner.unload_models()` when finished to release the folding model while retaining AtlasLM.
+
+## Scoring binders against a fixed target
+
+Use `KFoldLigandScorer` and `KFoldProteinScorer` to screen many ligands or protein binders against the same target.
+Each scorer prepares the target once at initialization and reuses it across predictions.
+
+### Ligand screening
+
+`KFoldLigandScorer` scores ligand SMILES strings against a target `Query` or YAML/JSON file:
+
+```python
+from kfold.inference.scorer import KFoldLigandScorer
+
+scorer = KFoldLigandScorer("target.yaml", fast=True)
+scores = scorer.predict_affinity("CC(=O)Oc1ccccc1C(=O)O")
+result = scorer.predict("CC(=O)Oc1ccccc1C(=O)O", compute_affinity=True)
+print(result.best.confidence_summary["target_binder"]["iptm"])
+print(result.affinity)
+```
+
+`predict()` returns a `FoldingResult` and accepts optional per-call overrides for `seed`, `num_samples`, `num_recycles`, `num_steps`, `compute_affinity`, and `constraints`.
+`predict_affinity()` returns a score dictionary (`p_activity`, `binary_logit`, `binding_probability`) without sampling structures, and accepts optional `seed` and `num_recycles` overrides.
+Affinity prediction (`compute_affinity=True` or `predict_affinity()`) requires a single-chain protein target with no covalent bonds.
+
+### Protein binder screening
+
+`KFoldProteinScorer` scores single protein sequences or `(sequence1, sequence2)` pairs (such as antibody heavy and light chains):
+
+```python
+from kfold.inference.scorer import KFoldProteinScorer
+
+scorer = KFoldProteinScorer("antigen.yaml", fast=True)
+single_result = scorer.predict("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQANL")
+pair_result = scorer.predict(("EVQLVESGGGLVQ...", "DIQMTQSPSSLS..."))
+print(pair_result.best.confidence_summary["target_binder"]["iptm"])
+```
+
+`predict()` returns a `FoldingResult` and accepts optional per-call overrides for `seed`, `num_samples`, `num_recycles`, `num_steps`, and `constraints`.
+
+### Scorer options
+
+| Argument | Default | Description |
+| --- | --- | --- |
+| `target` | Required | Target `Query` or YAML/JSON path. |
+| `seed` | `42` | Default positive seed for target preparation and scoring. |
+| `num_apos` | `1` | Generated apos per protein entry (1–5). |
+| `num_samples` | `1` | Diffusion samples per candidate. |
+| `num_recycles` | `3` | Recycling iterations. |
+| `num_steps` | `100` | Diffusion steps. |
+| `fast` | `False` | Enable TF32 diffusion sampling. |
+| `use_struct_encoder` | `None` | `KFoldLigandScorer` only: encode target apo structures (defaults to `True`, or inherited from `runner`). |
+| `use_target_struct_encoder` | `None` | `KFoldProteinScorer` only: encode target apo structures (defaults to `True`, or inherited from `runner`). |
+| `use_binder_struct_encoder` | `None` | `KFoldProteinScorer` only: encode binder apo structures (defaults to `True`, or inherited from `runner`). |
+| `use_apo_adapter` | `None` | Enable the apo adapter (defaults to `False`, or inherited from `runner`). |
+| `apo_config` | `None` | `ApoConfig` for automatic apo generation. |
+| `steering_config` | `None` | `SteeringConfig` for inference steering. |
+| `cache_dir` | `None` | Hugging Face cache directory. |
+| `device` | `None` | CUDA device when loading a new model (defaults to `"cuda"`). |
+| `runner` | `None` | Pre-loaded `KFoldRunner` in eval mode; excludes `device`, `apo_config`, and `cache_dir`. |
+
+Each sample's `confidence_summary` includes `target_binder["iptm"]` for the target–binder interface.
+
+Use `scorer.ligand_id` (default `"L"`), `scorer.binder_id` (default `"B"`), or `scorer.pair_ids` (default `("H", "L")`) when passing per-call `constraints` to `predict()` (combined with any constraints on `target`):
+
+```python
+from kfold.inference.query import PocketConstraint
+
+constraint = PocketConstraint(
+    binder=scorer.ligand_id,
+    sites=(("A", 12), ("A", 13), ("A", 14)),
+    max_distance=6.0,
+)
+result = scorer.predict("CC(=O)Oc1ccccc1C(=O)O", constraints=[constraint])
+```

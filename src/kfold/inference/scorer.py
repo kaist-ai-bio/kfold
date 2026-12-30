@@ -93,13 +93,13 @@ class _KFoldScorer:
         num_recycles: int,
         num_steps: int,
         fast: bool = False,
-        use_target_struct_encoder: bool,
-        use_binder_struct_encoder: bool,
+        use_target_struct_encoder: bool | None,
+        use_binder_struct_encoder: bool | None,
         use_apo_adapter: bool | None,
         apo_config: ApoConfig | None,
         steering_config: SteeringConfig | None,
         cache_dir: str | Path | None,
-        device: str | torch.device,
+        device: str | torch.device | None,
         runner: KFoldRunner | None,
         release_apo_models: bool,
     ) -> None:
@@ -117,11 +117,18 @@ class _KFoldScorer:
 
         self._owns_runner = runner is None
         if runner is None:
+            resolved_device = "cuda" if device is None else device
+            resolved_target_struct = (
+                True if use_target_struct_encoder is None else use_target_struct_encoder
+            )
+            resolved_binder_struct = (
+                True if use_binder_struct_encoder is None else use_binder_struct_encoder
+            )
             resolved_apo_adapter = bool(use_apo_adapter)
             model = KFold.from_pretrained(
-                device=device,
+                device=resolved_device,
                 cache_dir=cache_dir,
-                use_struct_encoder=use_target_struct_encoder or use_binder_struct_encoder,
+                use_struct_encoder=resolved_target_struct or resolved_binder_struct,
                 use_rna_encoder=query.has_rna,
                 use_apo_adapter=resolved_apo_adapter,
             )
@@ -133,12 +140,31 @@ class _KFoldScorer:
                 verbose=False,
             )
         else:
-            if apo_config is not None or cache_dir is not None:
+            if device is not None or apo_config is not None or cache_dir is not None:
                 raise ValueError(
-                    "Pass apo_config and cache_dir to KFoldRunner when supplying runner."
+                    "Pass device, apo_config, and cache_dir when creating runner, "
+                    "not alongside runner."
                 )
             if runner.model.training:
                 raise ValueError("The supplied runner's model must be in eval mode.")
+            has_struct_encoder = runner.model.prot_struct_encoder is not None
+            if (use_target_struct_encoder or use_binder_struct_encoder) and (
+                not has_struct_encoder
+            ):
+                raise ValueError(
+                    "The supplied runner's model does not have the protein "
+                    "structure encoder loaded."
+                )
+            resolved_target_struct = (
+                has_struct_encoder
+                if use_target_struct_encoder is None
+                else use_target_struct_encoder
+            )
+            resolved_binder_struct = (
+                has_struct_encoder
+                if use_binder_struct_encoder is None
+                else use_binder_struct_encoder
+            )
             resolved_apo_adapter = (
                 runner.model.use_apo_adapter
                 if use_apo_adapter is None
@@ -151,9 +177,8 @@ class _KFoldScorer:
             runner.steering_config if steering_config is None else steering_config
         )
         self.use_apo_adapter = resolved_apo_adapter
-        has_struct_encoder = runner.model.prot_struct_encoder is not None
-        self.use_target_struct_encoder = has_struct_encoder and use_target_struct_encoder
-        self.use_binder_struct_encoder = has_struct_encoder and use_binder_struct_encoder
+        self.use_target_struct_encoder = resolved_target_struct
+        self.use_binder_struct_encoder = resolved_binder_struct
 
         if self.steering_config.physical_enabled and self.num_samples < 2:
             logger.warning(
@@ -164,7 +189,9 @@ class _KFoldScorer:
 
         with torch.inference_mode(), torch.random.fork_rng(devices=[self.runner.device]):
             apos, priors = self._prepare_ensembles(
-                query, seed, self.use_target_struct_encoder
+                query,
+                seed,
+                self.use_target_struct_encoder,
             )
             if release_apo_models and any(
                 not entry.apo for entry in query.protein_entries
@@ -214,15 +241,18 @@ class _KFoldScorer:
             index += 1
         return name
 
-    def _resolve_seed(self, seed: int | None) -> int:
-        if seed is None:
-            return self.seed
-        if seed < 1:
-            raise ValueError("Seed must be positive.")
-        return seed
+    def _resolve_positive(self, value: int | None, default: int, name: str) -> int:
+        if value is None:
+            return default
+        if value < 1:
+            raise ValueError(f"{name} must be positive.")
+        return value
 
     def _prepare_ensembles(
-        self, query: Query, seed: int, use_struct_encoder: bool
+        self,
+        query: Query,
+        seed: int,
+        use_struct_encoder: bool,
     ) -> tuple[list[ApoEnsemble], list[ApoEnsemble]]:
         apos, priors = self.runner.prepare_apo_and_prior(
             query, seed, self.num_apos, fast=self._apo_fast
@@ -332,6 +362,9 @@ class _KFoldScorer:
         *,
         mode: Mode,
         steering: ParticleGuidance | None,
+        num_samples: int,
+        num_recycles: int,
+        num_steps: int,
         binder: EncoderOutput | None = None,
     ) -> dict[str, dict[str, torch.Tensor]]:
         """Run KFold inference from pre-assembled target and binder encodings."""
@@ -345,9 +378,9 @@ class _KFoldScorer:
             torch.manual_seed(item.seed)
             return self.runner.model.inference(
                 item.f_input,
-                num_recycles=self.num_recycles,
-                num_steps=self.num_steps,
-                num_samples=self.num_samples,
+                num_recycles=num_recycles,
+                num_steps=num_steps,
+                num_samples=num_samples,
                 mode=mode,
                 steering=steering,
                 encoded=encoded,
@@ -361,6 +394,9 @@ class _KFoldScorer:
         out: dict[str, dict[str, torch.Tensor]],
         *,
         apo_seed: int,
+        num_samples: int,
+        num_recycles: int,
+        num_steps: int,
         affinity: dict[str, float] | None = None,
     ) -> FoldingResult:
         """Trim coordinate padding and summarize confidence for each sample."""
@@ -390,9 +426,9 @@ class _KFoldScorer:
         settings = {
             "version": __version__,
             "seed": item.seed,
-            "num_samples": self.num_samples,
-            "num_recycles": self.num_recycles,
-            "num_steps": self.num_steps,
+            "num_samples": num_samples,
+            "num_recycles": num_recycles,
+            "num_steps": num_steps,
             "fast": self.fast,
             "use_apo_adapter": self.use_apo_adapter,
             "compute_affinity": affinity is not None,
@@ -434,40 +470,28 @@ class KFoldLigandScorer(_KFoldScorer):
         self,
         target: str | Path | Query,
         *,
-        mode: Mode = "structure",
         seed: int = 42,
         num_apos: int = 1,
         num_samples: int = 1,
         num_recycles: int = 3,
         num_steps: int = 100,
         fast: bool = False,
-        use_struct_encoder: bool = True,
+        use_struct_encoder: bool | None = None,
         use_apo_adapter: bool | None = None,
         apo_config: ApoConfig | None = None,
         steering_config: SteeringConfig | None = None,
         cache_dir: str | Path | None = None,
-        device: str | torch.device = "cuda",
+        device: str | torch.device | None = None,
         runner: KFoldRunner | None = None,
     ) -> None:
-        """Prepare the target. Affinity modes require one protein chain."""
+        """Prepare the target for ligand screening."""
         query = _load_target(target)
-        resolved_steering = (
-            steering_config
-            if steering_config is not None
-            else (runner.steering_config if runner is not None else DEFAULT_STEERING)
-        )
         self._supports_affinity = (
             len(query.sequences) == 1
             and isinstance(query.sequences[0], ProteinSequence)
             and len(query.sequences[0].id) == 1
             and not query.bonds
         )
-        self._validate_mode(mode)
-        if mode == "affinity_only" and (
-            query.constraints or resolved_steering.physical_enabled
-        ):
-            raise ValueError("Steering requires structure sampling.")
-        self.mode = mode
         super().__init__(
             query,
             seed=seed,
@@ -498,53 +522,104 @@ class KFoldLigandScorer(_KFoldScorer):
         """Return the chain ID assigned to scored ligands."""
         return self._ligand_id
 
-    def _validate_mode(self, mode: Mode) -> None:
-        if mode not in ("structure", "structure+affinity", "affinity_only"):
-            raise ValueError(f"Unknown prediction mode: {mode}")
-        if mode != "structure" and not self._supports_affinity:
-            raise ValueError(
-                "Affinity requires one protein chain and one noncovalent ligand."
-            )
-
     @torch.inference_mode()
-    def __call__(
+    def predict(
         self,
         smiles: str,
         *,
         seed: int | None = None,
-        mode: Mode | None = None,
+        num_samples: int | None = None,
+        num_recycles: int | None = None,
+        num_steps: int | None = None,
+        compute_affinity: bool = False,
         constraints: Sequence[Constraint] | None = None,
-    ) -> FoldingResult | dict[str, float]:
-        """Return a folding result or a score dictionary for affinity_only."""
-        seed = self._resolve_seed(seed)
-        mode = self.mode if mode is None else mode
-        self._validate_mode(mode)
+    ) -> FoldingResult:
+        """Predict complex structure for one ligand SMILES."""
+        seed = self._resolve_positive(seed, self.seed, "seed")
+        num_samples = self._resolve_positive(num_samples, self.num_samples, "num_samples")
+        num_recycles = self._resolve_positive(
+            num_recycles, self.num_recycles, "num_recycles"
+        )
+        num_steps = self._resolve_positive(num_steps, self.num_steps, "num_steps")
+        if compute_affinity and not self._supports_affinity:
+            raise ValueError(
+                "Affinity requires one protein chain and one noncovalent ligand."
+            )
         call_constraints = _validate_constraints(constraints)
         use_steering = (
             bool(self._target.query.constraints)
             or bool(call_constraints)
             or self.steering_config.physical_enabled
         )
-        if mode == "affinity_only" and use_steering:
-            raise ValueError("Steering requires structure sampling.")
 
         entry = LigandSequence(id=[self._ligand_id], smiles=smiles)
         item, steering = self._build_input(
             entry,
             seed,
-            num_samples=0 if mode == "affinity_only" else self.num_samples,
+            num_samples=num_samples,
             constraints=call_constraints,
-            copy_target=mode != "affinity_only",
+            copy_target=True,
             use_steering=use_steering,
         )
-        out = self._run_model(item, mode=mode, steering=steering)
+        mode: Mode = "structure+affinity" if compute_affinity else "structure"
+        out = self._run_model(
+            item,
+            mode=mode,
+            steering=steering,
+            num_samples=num_samples,
+            num_recycles=num_recycles,
+            num_steps=num_steps,
+        )
 
-        affinity = None
-        if mode != "structure":
-            affinity = {name: value.item() for name, value in out["affinity"].items()}
-            if mode == "affinity_only":
-                return affinity
-        return self._structure_result(item, out, apo_seed=self.seed, affinity=affinity)
+        affinity = (
+            {name: value.item() for name, value in out["affinity"].items()}
+            if compute_affinity
+            else None
+        )
+        return self._structure_result(
+            item,
+            out,
+            apo_seed=self.seed,
+            num_samples=num_samples,
+            num_recycles=num_recycles,
+            num_steps=num_steps,
+            affinity=affinity,
+        )
+
+    @torch.inference_mode()
+    def predict_affinity(
+        self,
+        smiles: str,
+        *,
+        seed: int | None = None,
+        num_recycles: int | None = None,
+    ) -> dict[str, float]:
+        """Predict binding affinity scores without structure sampling."""
+        if not self._supports_affinity:
+            raise ValueError(
+                "Affinity requires one protein chain and one noncovalent ligand."
+            )
+        seed = self._resolve_positive(seed, self.seed, "seed")
+        num_recycles = self._resolve_positive(
+            num_recycles, self.num_recycles, "num_recycles"
+        )
+        entry = LigandSequence(id=[self._ligand_id], smiles=smiles)
+        item, _ = self._build_input(
+            entry,
+            seed,
+            num_samples=0,
+            copy_target=False,
+            use_steering=False,
+        )
+        out = self._run_model(
+            item,
+            mode="affinity_only",
+            steering=None,
+            num_samples=0,
+            num_recycles=num_recycles,
+            num_steps=self.num_steps,
+        )
+        return {name: value.item() for name, value in out["affinity"].items()}
 
 
 class KFoldProteinScorer(_KFoldScorer):
@@ -560,13 +635,13 @@ class KFoldProteinScorer(_KFoldScorer):
         num_recycles: int = 3,
         num_steps: int = 100,
         fast: bool = False,
-        use_target_struct_encoder: bool = True,
-        use_binder_struct_encoder: bool = True,
+        use_target_struct_encoder: bool | None = None,
+        use_binder_struct_encoder: bool | None = None,
         use_apo_adapter: bool | None = None,
         apo_config: ApoConfig | None = None,
         steering_config: SteeringConfig | None = None,
         cache_dir: str | Path | None = None,
-        device: str | torch.device = "cuda",
+        device: str | torch.device | None = None,
         runner: KFoldRunner | None = None,
     ) -> None:
         """Prepare the target and configure binder encoding."""
@@ -627,15 +702,23 @@ class KFoldProteinScorer(_KFoldScorer):
         )
 
     @torch.inference_mode()
-    def __call__(
+    def predict(
         self,
         sequence: str | tuple[str, str],
         *,
         seed: int | None = None,
+        num_samples: int | None = None,
+        num_recycles: int | None = None,
+        num_steps: int | None = None,
         constraints: Sequence[Constraint] | None = None,
     ) -> FoldingResult:
-        """Score one sequence or a pair of sequences sharing an apo frame."""
-        seed = self._resolve_seed(seed)
+        """Predict complex structure for one sequence or a paired sequence tuple."""
+        seed = self._resolve_positive(seed, self.seed, "seed")
+        num_samples = self._resolve_positive(num_samples, self.num_samples, "num_samples")
+        num_recycles = self._resolve_positive(
+            num_recycles, self.num_recycles, "num_recycles"
+        )
+        num_steps = self._resolve_positive(num_steps, self.num_steps, "num_steps")
         call_constraints = _validate_constraints(constraints)
         if isinstance(sequence, str):
             entry = ProteinSequence(id=[self._binder_id], sequence=sequence)
@@ -652,7 +735,9 @@ class KFoldProteinScorer(_KFoldScorer):
         query = Query(name=self._target.query.name, sequences=[entry])
         with torch.random.fork_rng(devices=[self.runner.device]):
             ensembles = self._prepare_ensembles(
-                query, seed, self.use_binder_struct_encoder
+                query,
+                seed,
+                self.use_binder_struct_encoder,
             )
 
         use_steering = (
@@ -663,7 +748,7 @@ class KFoldProteinScorer(_KFoldScorer):
         item, steering = self._build_input(
             entry,
             seed,
-            num_samples=self.num_samples,
+            num_samples=num_samples,
             binder_ensembles=ensembles,
             constraints=call_constraints,
             copy_target=True,
@@ -673,6 +758,16 @@ class KFoldProteinScorer(_KFoldScorer):
             item,
             mode="structure",
             steering=steering,
+            num_samples=num_samples,
+            num_recycles=num_recycles,
+            num_steps=num_steps,
             binder=self._encode_binder(item),
         )
-        return self._structure_result(item, out, apo_seed=seed)
+        return self._structure_result(
+            item,
+            out,
+            apo_seed=seed,
+            num_samples=num_samples,
+            num_recycles=num_recycles,
+            num_steps=num_steps,
+        )
